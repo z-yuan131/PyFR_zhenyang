@@ -93,11 +93,13 @@ class LinearNavierStokesIntInters(TplargsMixin,
                                   BaseflowIntInters,
                                   FluidIntIntersMixin,
                                   BaseAdvectionDiffusionIntInters):
+    _kprefix = 'pyfr.solvers.lnavstokes.kernels'
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
         self._be.pointwise.register('pyfr.solvers.navstokes.kernels.intconu')
-        self._be.pointwise.register('pyfr.solvers.lnavstokes.kernels.intcflux')
+        self._be.pointwise.register(f'{self._kprefix}.intcflux')
 
         self.kernels['con_u'] = lambda: self._be.kernel(
             'intconu', tplargs=self._tplargs, dims=[self.ninterfpts],
@@ -118,11 +120,13 @@ class LinearNavierStokesMPIInters(TplargsMixin,
                                   BaseflowMPIInters,
                                   FluidMPIIntersMixin,
                                   BaseAdvectionDiffusionMPIInters):
+    _kprefix = 'pyfr.solvers.lnavstokes.kernels'
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
         self._be.pointwise.register('pyfr.solvers.navstokes.kernels.mpiconu')
-        self._be.pointwise.register('pyfr.solvers.lnavstokes.kernels.mpicflux')
+        self._be.pointwise.register(f'{self._kprefix}.mpicflux')
 
         self.kernels['con_u'] = lambda: self._be.kernel(
             'mpiconu', tplargs=self._tplargs, dims=[self.ninterfpts],
@@ -143,6 +147,8 @@ class LinearNavierStokesBaseBCInters(TplargsMixin,
                                      BaseAdvectionDiffusionBCInters):
     cflux_state = None
 
+    _kprefix = 'pyfr.solvers.lnavstokes.kernels'
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
@@ -150,8 +156,8 @@ class LinearNavierStokesBaseBCInters(TplargsMixin,
         self._tplargs['bctype'] = self.type
         self._tplargs['bccfluxstate'] = self.cflux_state
 
-        self._be.pointwise.register('pyfr.solvers.lnavstokes.kernels.bcconu')
-        self._be.pointwise.register('pyfr.solvers.lnavstokes.kernels.bccflux')
+        self._be.pointwise.register(f'{self._kprefix}.bcconu')
+        self._be.pointwise.register(f'{self._kprefix}.bccflux')
 
         self.kernels['con_u'] = lambda: self._be.kernel(
             'bcconu', tplargs=self._tplargs, dims=[self.ninterfpts],

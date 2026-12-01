@@ -194,6 +194,7 @@ well as charateristics of the spatial and temporal schemes to be used.
 
    systems/constants.rst
    systems/solver.rst
+   systems/solver-adjoint-linear-navier-stokes.rst
    systems/solver-time-integrator.rst
    systems/solver-dual-time-integrator-multip.rst
    systems/solver-entropy-filter.rst
@@ -282,6 +283,7 @@ Solver Plugins
 .. toctree::
    :maxdepth: 3
 
+   plugins/solver-plugin-krylovschur.rst
    plugins/solver-plugin-source.rst
    plugins/solver-plugin-turbulence.rst
 

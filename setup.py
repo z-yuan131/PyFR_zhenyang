@@ -64,6 +64,10 @@ modules = [
     'pyfr.solvers.navstokes',
     'pyfr.solvers.navstokes.kernels',
     'pyfr.solvers.navstokes.kernels.bcs',
+    'pyfr.solvers.alnavstokes',
+    'pyfr.solvers.alnavstokes.kernels',
+    'pyfr.solvers.alnavstokes.kernels.bcs',
+    'pyfr.solvers.alnavstokes.kernels.rsolvers',
     'pyfr.solvers.lnavstokes',
     'pyfr.solvers.lnavstokes.kernels',
     'pyfr.solvers.lnavstokes.kernels.bcs',
@@ -108,10 +112,13 @@ package_data = {
     'pyfr.solvers.euler.kernels.rsolvers': ['*.mako'],
     'pyfr.solvers.navstokes.kernels': ['*.mako'],
     'pyfr.solvers.navstokes.kernels.bcs': ['*.mako'],
+    'pyfr.solvers.alnavstokes.kernels': ['*.mako'],
+    'pyfr.solvers.alnavstokes.kernels.bcs': ['*.mako'],
+    'pyfr.solvers.alnavstokes.kernels.rsolvers': ['*.mako'],
     'pyfr.solvers.lnavstokes.kernels': ['*.mako'],
     'pyfr.solvers.lnavstokes.kernels.bcs': ['*.mako'],
     'pyfr.solvers.lnavstokes.kernels.rsolvers': ['*.mako'],
-    'pyfr.tests': ['*.npz']
+    'pyfr.tests': ['*.npz', '*.mako']
 }
 
 # Hard dependencies
@@ -128,6 +135,7 @@ install_requires = [
 
 # Soft dependencies
 extras_require = {
+    'krylovschur': ['scipy >= 1.11'],
     'metal': ['pyobjc-framework-Metal >= 12.0']
 }
 

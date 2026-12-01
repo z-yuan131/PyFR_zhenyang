@@ -5,6 +5,8 @@ from pyfr.solvers.euler.elements import BaseFluidElements
 
 
 class LinearNavierStokesElements(BaseFluidElements, BaseAdvectionDiffusionElements):
+    _kprefix = 'pyfr.solvers.lnavstokes.kernels'
+
     # Use the density field for shock sensing
     shockvar = 'rho'
 
@@ -49,13 +51,16 @@ class LinearNavierStokesElements(BaseFluidElements, BaseAdvectionDiffusionElemen
 
         return [grad_rho, *grad_uvw, grad_p]
 
+    def _external_for_region(self, region):
+        return self._external_vals
+
     def set_backend(self, *args, **kwargs):
         super().set_backend(*args, **kwargs)
 
         if self.basis.order == 0:
             return
 
-        kprefix = 'pyfr.solvers.lnavstokes.kernels'
+        kprefix = self._kprefix
         self._be.pointwise.register(f'{kprefix}.tflux')
 
         shock_capturing = self.cfg.get('solver', 'shock-capturing')
@@ -89,7 +94,7 @@ class LinearNavierStokesElements(BaseFluidElements, BaseAdvectionDiffusionElemen
                     rcpdjac=self.rcpdjac_at('upts', 'curved'),
                     smats=self.curved_smat_at('upts'),
                     extrns=self._external_args,
-                    **self._external_vals
+                    **self._external_for_region(c)
                 ))
             if l in r:
                 tdisf.append(lambda uin: self._be.kernel(
@@ -99,7 +104,7 @@ class LinearNavierStokesElements(BaseFluidElements, BaseAdvectionDiffusionElemen
                     gradu=s(self._grad_upts, l),
                     verts=self.ploc_at('linspts', l), upts=self.upts,
                     extrns=self._external_args,
-                    **self._external_vals
+                    **self._external_for_region(l)
                 ))
 
             def tdisf_k(uin):
@@ -115,7 +120,7 @@ class LinearNavierStokesElements(BaseFluidElements, BaseAdvectionDiffusionElemen
                     f=s(self._vect_qpts, c), artvisc=s(av, c),
                     smats=self.curved_smat_at('qpts'),
                     extrns=self._external_args,
-                    **self._external_vals
+                    **self._external_for_region(c)
                 ))
             if l in r:
                 tdisf.append(lambda: self._be.kernel(
@@ -124,7 +129,7 @@ class LinearNavierStokesElements(BaseFluidElements, BaseAdvectionDiffusionElemen
                     f=s(self._vect_qpts, l), artvisc=s(av, l),
                     verts=self.ploc_at('linspts', l), upts=self.qpts,
                     extrns=self._external_args,
-                    **self._external_vals
+                    **self._external_for_region(l)
                 ))
 
             def tdisf_k():
@@ -140,7 +145,7 @@ class LinearNavierStokesElements(BaseFluidElements, BaseAdvectionDiffusionElemen
                     f=s(self._vect_upts, c), artvisc=s(av, c),
                     smats=self.curved_smat_at('upts'),
                     extrns=self._external_args,
-                    **self._external_vals
+                    **self._external_for_region(c)
                 ))
             if l in r:
                 tdisf.append(lambda uin: self._be.kernel(
@@ -149,7 +154,7 @@ class LinearNavierStokesElements(BaseFluidElements, BaseAdvectionDiffusionElemen
                     f=s(self._vect_upts, l), artvisc=s(av, l),
                     verts=self.ploc_at('linspts', l), upts=self.upts,
                     extrns=self._external_args,
-                    **self._external_vals
+                    **self._external_for_region(l)
                 ))
 
             def tdisf_k(uin):

@@ -1,4 +1,5 @@
 from pyfr.integrators import get_integrator
+from pyfr.solvers.alnavstokes import AdjointLinearNavierStokesSystem
 from pyfr.solvers.aceuler import ACEulerSystem
 from pyfr.solvers.acnavstokes import ACNavierStokesSystem
 from pyfr.solvers.base import BaseSystem
