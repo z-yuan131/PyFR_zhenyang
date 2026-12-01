@@ -1,5 +1,8 @@
+from functools import partial
+
 import numpy as np
 
+from pyfr.mpiutil import mpi
 from pyfr.solvers.baseadvecdiff import (BaseAdvectionDiffusionBCInters,
                                         BaseAdvectionDiffusionIntInters,
                                         BaseAdvectionDiffusionMPIInters)
@@ -9,7 +12,41 @@ from pyfr.solvers.euler.inters import (FluidIntIntersMixin,
 from pyfr.solvers.navstokes.inters import TplargsMixin
 
 
-class BaseflowIntInters:
+def average_baseflow_faces(system):
+    """Give each side of an internal face the same fixed flux coefficients."""
+    k, *_ = system._get_kernels(None, None)
+    m = system._mpireqs
+    packs, unpacks, requests = [], [], []
+    for field in ('baseflow', 'basegrad'):
+        packs.extend(k[f'mpiint/{field}_pack'])
+        unpacks.extend(k[f'mpiint/{field}_unpack'])
+        requests.extend(m[f'{field}_recv'] + m[f'{field}_send'])
+
+    system.backend.run_kernels(packs + k['iint/average_base'] +
+                               k['bcint/wall_base'], wait=True)
+    if requests:
+        mpi.Prequest.Startall(requests)
+        mpi.Prequest.Waitall(requests)
+        system.backend.run_kernels(unpacks + k['mpiint/average_base'], wait=True)
+
+
+class BaseflowFaceInters:
+    def _bind_baseflow(self, mpi_face):
+        be = self._be
+        self._set_external('ub', f'in view fpdtype_t[{self.nvars}]',
+                           value=self._baseflow_lhs)
+        self._set_external('gb', f'in view fpdtype_t[{self.ndims}][{self.nvars}]',
+                           value=self._basegrad_lhs)
+        be.pointwise.register('pyfr.solvers.lnavstokes.kernels.averagebase')
+        self.kernels['average_base'] = lambda: be.kernel(
+            'averagebase', dims=[self.ninterfpts],
+            tplargs=dict(nvars=self.nvars, ndims=self.ndims, mpi_face=mpi_face),
+            ul=self._baseflow_lhs, ur=self._baseflow_rhs,
+            gl=self._basegrad_lhs, gr=self._basegrad_rhs
+        )
+
+
+class BaseflowIntInters(BaseflowFaceInters):
     def __init__(self, be, lhs, rhs, elemap, cfg):
         super().__init__(be, lhs, rhs, elemap, cfg)
 
@@ -19,46 +56,28 @@ class BaseflowIntInters:
         self._basegrad_lhs = self._vect_view(lhs, 'get_basegrad_for_inter')
         self._basegrad_rhs = self._vect_view(rhs, 'get_basegrad_for_inter')
 
-        """
-        self._set_external('ubl', f'in fpdtype_t[{self.nvars}]',
-                           value=self._baseflow_lhs)
-        self._set_external('ubr', f'in fpdtype_t[{self.nvars}]',
-                           value=self._baseflow_rhs)
-        self._set_external('gbl', f'in fpdtype_t[{self.ndims}][{self.nvars}]',
-                           value=self._basegrad_lhs)
-        self._set_external('gbr', f'in fpdtype_t[{self.ndims}][{self.nvars}]',
-                           value=self._basegrad_rhs)
-        """
-        self._set_external('ub', f'in view fpdtype_t[{self.nvars}]',
-                           value=self._baseflow_lhs)
-        self._set_external('gb', f'in view fpdtype_t[{self.ndims}][{self.nvars}]',
-                           value=self._basegrad_lhs)
+        self._bind_baseflow(mpi_face=False)
 
 
-class BaseflowMPIInters:
+class BaseflowMPIInters(BaseflowFaceInters):
     def __init__(self, be, lhs, rhsrank, elemap, cfg):
         super().__init__(be, lhs, rhsrank, elemap, cfg)
 
-        # Prototype assumption: baseflow is smooth; use lhs for rhs.
         self._baseflow_lhs = self._scal_xchg_view(lhs, 'get_baseflow_for_inter')
-        self._baseflow_rhs = self._baseflow_lhs
+        self._baseflow_rhs = be.xchg_matrix_for_view(self._baseflow_lhs)
         self._basegrad_lhs = self._vect_xchg_view(lhs, 'get_basegrad_for_inter')
-        self._basegrad_rhs = self._basegrad_lhs
+        self._basegrad_rhs = be.xchg_matrix_for_view(self._basegrad_lhs)
+        self._bind_baseflow(mpi_face=True)
 
-        """
-        self._set_external('ubl', f'in fpdtype_t[{self.nvars}]',
-                           value=self._baseflow_lhs)
-        self._set_external('ubr', f'in fpdtype_t[{self.nvars}]',
-                           value=self._baseflow_rhs)
-        self._set_external('gbl', f'in fpdtype_t[{self.ndims}][{self.nvars}]',
-                           value=self._basegrad_lhs)
-        self._set_external('gbr', f'in fpdtype_t[{self.ndims}][{self.nvars}]',
-                           value=self._basegrad_rhs)
-        """
-        self._set_external('ub', f'in view fpdtype_t[{self.nvars}]',
-                           value=self._baseflow_lhs)
-        self._set_external('gb', f'in view fpdtype_t[{self.ndims}][{self.nvars}]',
-                           value=self._basegrad_lhs)
+        # The mean is static. Exchange both traces once during system commit.
+        for field, local, remote in [
+                ('baseflow', self._baseflow_lhs, self._baseflow_rhs),
+                ('basegrad', self._basegrad_lhs, self._basegrad_rhs)]:
+            tag = next(self._mpi_tag_counter)
+            self.kernels[f'{field}_pack'] = partial(be.kernel, 'pack', local)
+            self.kernels[f'{field}_unpack'] = partial(be.kernel, 'unpack', remote)
+            self.mpireqs[f'{field}_send'] = partial(local.sendreq, rhsrank, tag)
+            self.mpireqs[f'{field}_recv'] = partial(remote.recvreq, rhsrank, tag)
 
 
 class BaseflowBCInters:
@@ -68,25 +87,25 @@ class BaseflowBCInters:
         self._baseflow_lhs = self._scal_view(lhs, 'get_baseflow_for_inter')
         self._basegrad_lhs = self._vect_view(lhs, 'get_basegrad_for_inter')
 
-        """
-        self._set_external('ubl', f'in fpdtype_t[{self.nvars}]',
-                           value=self._baseflow_lhs)
-        self._set_external('gbl', f'in fpdtype_t[{self.ndims}][{self.nvars}]',
-                           value=self._basegrad_lhs)
-        """
         self._set_external('ub', f'in view fpdtype_t[{self.nvars}]',
                            value=self._baseflow_lhs)
         self._set_external('gb', f'in view fpdtype_t[{self.ndims}][{self.nvars}]',
                            value=self._basegrad_lhs)
 
-        self._be.pointwise.register('pyfr.solvers.lnavstokes.kernels.bcconub')
-
+        be.pointwise.register('pyfr.solvers.lnavstokes.kernels.bcconub')
+        wall = self.type == 'no-slp-adia-wall'
+        conservative = cfg.get('solver', 'system') == 'linear-navier-stokes'
         self.kernels['con_ub'] = lambda: self._be.kernel(
-            'bcconub', tplargs=self._tplargs, dims=[self.ninterfpts],
-            extrns=self._external_args, ulin=self._scal_lhs,
-            ulout=self._comm_lhs, nlin=self._pnorm_lhs,
-            **self._external_vals
+            'bcconub', dims=[self.ninterfpts],
+            tplargs=dict(nvars=self.nvars, wall=wall, conservative=conservative),
+            ulin=self._scal_lhs, ulout=self._comm_lhs
         )
+        if wall:
+            be.pointwise.register('pyfr.solvers.lnavstokes.kernels.wallbase')
+            self.kernels['wall_base'] = lambda: be.kernel(
+                'wallbase', dims=[self.ninterfpts], tplargs=dict(nvars=self.nvars),
+                ub=self._baseflow_lhs
+            )
 
 
 class LinearNavierStokesIntInters(TplargsMixin,

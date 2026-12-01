@@ -16,8 +16,8 @@ def _sort_idx(vals, which):
         key = np.real(vals)
     elif which in {'LM'}:
         key = np.abs(vals)
-    elif which in {'LI'}:
-        key = np.imag(vals)
+    elif which == 'LI':
+        key = abs(np.imag(vals))
     else:
         raise ValueError(f'Unsupported which={which}')
     return np.argsort(key)[::-1]
@@ -104,9 +104,9 @@ class ParpackRCISession:
             raise ValueError('k must satisfy 1 <= k < n')
 
         # Krylov subspace dimension
-        self.ncv = int(ncv or max(2*self.k + 10, 20))
-        if not (self.k + 1 <= self.ncv <= self.nglob):
-            raise ValueError('ncv must satisfy k + 1 <= ncv <= n')
+        self.ncv = int(ncv or min(self.nglob, max(2*self.k + 10, 20)))
+        if not (self.k + 2 <= self.ncv <= self.nglob):
+            raise ValueError('ncv must satisfy k + 2 <= ncv <= n')
 
         self.maxiter = int(maxiter or max(300, 40*self.ncv))
 
@@ -304,15 +304,19 @@ class ParpackRCISession:
         if info_e.value != 0:
             raise RuntimeError(f'pdneupd_c failed with info={info_e.value}')
 
-        vals = dr[:self.k] + 1j*di[:self.k]
+        vals = dr[:nconv] + 1j*di[:nconv]
         order = _sort_idx(vals, self.which)
-        vals = vals[order]
-
         if not return_eigenvectors:
-            return vals
+            return vals[order]
 
-        vecs_local = z[:, :self.k][:, order]
-        return vals, vecs_local
+        # PDNEUPD stores a complex pair in two adjacent real columns.
+        vecs = z[:, :nconv].astype(complex)
+        for j in np.flatnonzero(di[:nconv] > 0):
+            if j + 1 == nconv or vals[j + 1] != vals[j].conjugate():
+                raise RuntimeError('Incomplete complex pair from PARPACK')
+            vecs[:, j] += 1j*z[:, j + 1]
+            vecs[:, j + 1] = vecs[:, j].conj()
+        return vals[order], vecs[:, order]
 
     def save_state(self, path, *, tcurr=None, nacptsteps=None):
         path = Path(path)
@@ -427,8 +431,7 @@ class ArnoldiPlugin(BaseSolverPlugin):
 
         #self._run_at_step = self.cfg.getint(cfgsect, 'run-at-step', 0)
         
-        # Why we need this? Shouldn't we alway abort when done??
-        #self._abort_when_done = self.cfg.getbool(cfgsect, 'abort-when-done', True)
+        self._abort_when_done = self.cfg.getbool(cfgsect, 'abort-when-done', True)
 
         # The whole naming routine should be checked, making sure they are aligned with the other plugins and when making output for the eigenvectors, we can simply use native writer.
         basedir = self.cfg.getpath(cfgsect, 'basedir', '.', abs=True)
@@ -459,10 +462,9 @@ class ArnoldiPlugin(BaseSolverPlugin):
 
         # Get the element map and register
         self._ele_types = list(intg.system.ele_types)
-        self._emap = intg.system.ele_map
         self._banks = intg.system.ele_banks
         self._ridx = getattr(intg, '_idxcurr', 0)
-        self._convars = list(first(self._emap.values()).convars)
+        self._convars = list(first(intg.system.ele_map.values()).convars)
 
         # Get local and global DOF
         self._parts = []
@@ -473,32 +475,9 @@ class ArnoldiPlugin(BaseSolverPlugin):
         self._nloc = sum(n for _, _, n in self._parts)
         self._nglob = int(self._comm.allreduce(self._nloc))
 
-        # Prepare a writer for the eigenvalues and eigenvectors
-        self._vecs_writer = None
-        ershapes, erdata = {}, {}
-        for etype in self._ele_types:
-            if etype in intg.system.mesh.eidxs:
-                ershapes[etype] = (self.nvars*self._k, self._emap[etype].nupts)
-                erdata[etype] = intg.system.mesh.eidxs[etype]
-
-        self._vecs_writer = NativeWriter.from_integrator(intg, basedir, basename, 
+        self._vecs_writer = NativeWriter.from_integrator(intg, basedir, basename,
                                                         'arnoldi')
-        self._vecs_writer.set_shapes_eidxs(ershapes, erdata)
         self._vecs_async_timeout = self.cfg.getfloat(cfgsect, 'async-timeout', 0)
-        """
-        if self._write_vecs_pyfrs:
-            ershapes, erdata = {}, {}
-            for etype in self._ele_types:
-                if etype in intg.system.mesh.eidxs:
-                    ershapes[etype] = (self.nvars*self._k, self._emap[etype].nupts)
-                    erdata[etype] = intg.system.mesh.eidxs[etype]
-
-            self._vecs_writer = NativeWriter.from_integrator(
-                intg, vecs_pyfrs.parent, vecs_pyfrs.name, 'arnoldi'
-            )
-            self._vecs_writer.set_shapes_eidxs(ershapes, erdata)
-            self._vecs_async_timeout = self.cfg.getfloat(cfgsect, 'async-timeout', 0)
-        """
 
         self._session = None
         #self._last_exchange_step = None
@@ -538,16 +517,15 @@ class ArnoldiPlugin(BaseSolverPlugin):
         intg._idxcurr = ridx
         intg._invalidate_caches()
 
-    def _prepare_vecs_metadata(self, intg):
+    def _prepare_vecs_metadata(self, intg, vals, fields):
         comm, rank, root = get_comm_rank_root()
-
-        fields = [f'ev{j}_{v}' for j in range(self._k) for v in self._convars]
 
         stats = Inifile()
         stats.set('data', 'fields', ','.join(fields))
         stats.set('data', 'prefix', 'arnoldi')
-        stats.set('arnoldi', 'n-eigs', self._k)
+        stats.set('arnoldi', 'n-eigs', len(vals))
         stats.set('arnoldi', 'which', self._which)
+        stats.set('arnoldi', 'sample-dt', self._sample_dt)
         intg.collect_stats(stats)
 
         if rank == root:
@@ -562,42 +540,29 @@ class ArnoldiPlugin(BaseSolverPlugin):
 
         return metadata
 
-    def _prepare_vecs_data(self, vecs_loc):
-        data = {}
-
-        # For each element type, stack [mode0(all vars), mode1(all vars), ...]
-        # into writer shape (neles, nvars*k, nupts).
-        off = 0
-        for etype, sh, n in self._parts:
-            modes = []
-            for j in range(self._k):
-                vj = vecs_loc[off:off + n, j].reshape(sh)
-                modes.append(vj.transpose(2, 1, 0))
-
-            data[etype] = np.concatenate(modes, axis=1)
-            off += n
-
-        return data
-
     def _save_results(self, intg, vals, vecs_loc):
-        # self._vals_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Save the eigenvalues 
         if self._rank == self._root:
             np.save(self._vals_path, vals)
 
-        #if self._save_vecs_npy:
-        #    np.save(self._vecs_path, vecs_loc)
+        # Keep the existing field names for real modes.
+        columns, fields = [], []
+        for j, val in enumerate(vals):
+            parts = [('real_', vecs_loc[:, j].real), ('imag_', vecs_loc[:, j].imag)]
+            if val.imag == 0:
+                parts = [('', vecs_loc[:, j].real)]
+            for suffix, column in parts:
+                columns.append(column)
+                fields.extend(f'ev{j}_{suffix}{v}' for v in self._convars)
 
-        #if self._vecs_writer is not None:
-        #    metadata = self._prepare_vecs_metadata(intg)
-        #    data = self._prepare_vecs_data(vecs_loc)
-        #    self._vecs_writer.write(data, intg.tcurr, metadata,
-        #                            self._vecs_async_timeout)
-
-        # Save eigenvectors using the pyfr native writer
-        metadata = self._prepare_vecs_metadata(intg)
-        data = self._prepare_vecs_data(vecs_loc)
+        shapes, data = {}, {}
+        off = 0
+        for etype, shape, n in self._parts:
+            shapes[etype] = (len(fields), shape[0])
+            modes = [column[off:off + n].reshape(shape).T for column in columns]
+            data[etype] = np.concatenate(modes, axis=1)
+            off += n
+        self._vecs_writer.set_shapes_eidxs(shapes, intg.system.mesh.eidxs)
+        metadata = self._prepare_vecs_metadata(intg, vals, fields)
         self._vecs_writer.write(data, intg.tcurr, metadata,
                                 self._vecs_async_timeout)
 
@@ -758,7 +723,7 @@ class ArnoldiPlugin(BaseSolverPlugin):
 
         # I think this should be default, why still running after PARPACK is done? Just abort the time-stepper if PARPACK is done and we want to abort
         if self._done and self._abort_when_done:
-            intg.plugin_abort('Arnoldi/PARPACK finished (ido=99)')
+            intg.plugin_abort('Arnoldi/PARPACK finished (ido=99)', successful=True)
 
         # Update the last output time
         self.tout_last = intg.tcurr

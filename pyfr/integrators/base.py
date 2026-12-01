@@ -70,15 +70,17 @@ class BaseIntegrator:
         self._plugin_wtimes = defaultdict(lambda: 0)
 
         # Abort computation
-        self._abort = False
+        self._abort = 0
         self._abort_reason = ''
 
         # Saving serialised data to checkpoint files
         self.serialiser = Serialiser()
 
-    def plugin_abort(self, reason):
-        self._abort = True
-        self._abort_reason = self._abort_reason or reason
+    def plugin_abort(self, reason, *, successful=False):
+        # A failure on any rank takes precedence over normal early completion.
+        status = 1 if successful else 2
+        if status > self._abort:
+            self._abort, self._abort_reason = status, reason
 
     def _get_plugins(self, initsoln):
         plugins = []
@@ -215,11 +217,16 @@ class BaseIntegrator:
     def _check_abort(self):
         comm, rank, root = get_comm_rank_root()
 
-        if scal_coll(comm.Allreduce, int(self._abort), op=mpi.LOR):
+        if status := scal_coll(comm.Allreduce, self._abort, op=mpi.MAX):
             self._finalise_plugins()
 
-            reason = self._abort_reason
-            sys.exit(comm.allreduce(reason, op=lambda x, y: x or y))
+            reason = self._abort_reason if self._abort == status else ''
+            reason = comm.allreduce(reason, op=lambda x, y: x or y)
+            if status == 1:
+                if rank == root:
+                    print(reason, flush=True)
+                sys.exit(0)
+            sys.exit(reason)
 
 
 class BaseCommon:

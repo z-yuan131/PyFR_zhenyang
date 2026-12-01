@@ -17,6 +17,7 @@ class _Mesh:
 
     ndims: int = None
     subset: bool = False
+    pname: str = None
 
     creator: str = None
     codec: list = None
@@ -225,7 +226,8 @@ class NativeReader:
             pname = einfo = ninfo = None
 
         # Broadcast this metadata
-        ppath = 'partitionings/' + comm.bcast(pname, root=root)
+        self.mesh.pname = comm.bcast(pname, root=root)
+        ppath = 'partitionings/' + self.mesh.pname
         einfo = comm.scatter(einfo, root=root)
         self.neighbours = comm.scatter(ninfo, root=root)
 

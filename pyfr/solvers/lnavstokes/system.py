@@ -2,17 +2,13 @@ import numpy as np
 
 from pyfr.cache import memoize
 from pyfr.readers.native import NativeReader
+from pyfr.solvers.baseadvecdiff import BaseAdvectionDiffusionSystem
 from pyfr.solvers.lnavstokes.elements import LinearNavierStokesElements
-#from pyfr.solvers.navstokes.elements import NavierStokesElements
 from pyfr.solvers.lnavstokes.inters import (LinearNavierStokesBaseBCInters,
                                             LinearNavierStokesIntInters,
-                                            LinearNavierStokesMPIInters)
-#from pyfr.solvers.navstokes.inters import (NavierStokesBaseBCInters,
-#                                            NavierStokesIntInters,
-#                                            NavierStokesMPIInters)
-#from pyfr.solvers.navstokes.system import NavierStokesSystem
-from pyfr.solvers.baseadvecdiff import BaseAdvectionDiffusionSystem
-
+                                            LinearNavierStokesMPIInters,
+                                            average_baseflow_faces)
+from pyfr.solvers.navstokes.elements import NavierStokesElements
 
 
 class LinearNavierStokesSystem(BaseAdvectionDiffusionSystem):
@@ -21,20 +17,14 @@ class LinearNavierStokesSystem(BaseAdvectionDiffusionSystem):
     intinterscls = LinearNavierStokesIntInters
     mpiinterscls = LinearNavierStokesMPIInters
     bbcinterscls = LinearNavierStokesBaseBCInters
-    #elementscls = NavierStokesElements
-    #intinterscls = NavierStokesIntInters
-    #mpiinterscls = NavierStokesMPIInters
-    #bbcinterscls = NavierStokesBaseBCInters
 
     def __init__(self, backend, mesh, initsoln, nregs, cfg, serialiser):
-        self._mesh = mesh
-        self._initsoln = initsoln
-        self._m0 = {}
-
         self.baseflow_upts = []
         self.baseflow_fpts = []
+        self.baseflow_qpts = []
         self.baseflow_grad_upts = []
         self.baseflow_grad_fpts = []
+        self.baseflow_grad_qpts = []
 
         super().__init__(backend, mesh, initsoln, nregs, cfg, serialiser)
 
@@ -44,6 +34,7 @@ class LinearNavierStokesSystem(BaseAdvectionDiffusionSystem):
 
         # Fill placeholders using this system pipeline.
         self._init_baseflow_cache()
+        average_baseflow_faces(self)
 
     def _load_eles(self, mesh, initsoln, nregs, nonce):
         eles, elemap = super()._load_eles(mesh, initsoln, nregs, nonce)
@@ -51,35 +42,36 @@ class LinearNavierStokesSystem(BaseAdvectionDiffusionSystem):
         # Cache interpolation operators needed after BaseSystem.commit()
         # deletes self.ele_map.
         self._m0 = {etype: ele.basis.m0 for etype, ele in elemap.items()}
+        self._m7 = {etype: ele.basis.m7 for etype, ele in elemap.items()
+                    if 'flux' in ele.antialias}
+        self._bases = {etype: (type(ele.basis), ele.basis.upts)
+                       for etype, ele in elemap.items()}
 
         self._alloc_baseflow_placeholders(elemap, nonce)
         return eles, elemap
 
     def _alloc_baseflow_placeholders(self, elemap, nonce):
         ndims = self.ndims
-        for etype, ele in elemap.items():
+        for ele in elemap.values():
             nupts, nvars, neles = ele.nupts, ele.nvars, ele.neles
             nfpts = ele.nfpts
 
-            zub_u = np.zeros((nupts, nvars, neles), dtype=self.backend.fpdtype)
-            zub_f = np.zeros((nfpts, nvars, neles), dtype=self.backend.fpdtype)
-            zgb_u = np.zeros((ndims, nupts, nvars, neles),
-                             dtype=self.backend.fpdtype)
-            zgb_f = np.zeros((ndims, nfpts, nvars, neles),
-                             dtype=self.backend.fpdtype)
+            def alloc(npts, name):
+                shape = (npts, nvars, neles)
+                state = self.backend.matrix(shape, tags={'align'},
+                                            extent=nonce + 'baseflow_' + name)
+                grad = self.backend.matrix((ndims, *shape), tags={'align'},
+                                           extent=nonce + 'baseflow_grad_' + name)
+                return state, grad
 
-            ub_u = self.backend.matrix((nupts, nvars, neles),
-                                       initval=zub_u, tags={'align'},
-                                       extent=nonce + 'baseflow_upts')
-            ub_f = self.backend.matrix((nfpts, nvars, neles),
-                                       initval=zub_f, tags={'align'},
-                                       extent=nonce + 'baseflow_fpts')
-            gb_u = self.backend.matrix((self.ndims, nupts, nvars, neles),
-                                       initval=zgb_u, tags={'align'},
-                                       extent=nonce + 'baseflow_grad_upts')
-            gb_f = self.backend.matrix((self.ndims, nfpts, nvars, neles),
-                                       initval=zgb_f, tags={'align'},
-                                       extent=nonce + 'baseflow_grad_fpts')
+            ub_u, gb_u = alloc(nupts, 'upts')
+            ub_f, gb_f = alloc(nfpts, 'fpts')
+            if 'flux' in ele.antialias:
+                ub_q, gb_q = alloc(ele.nqpts, 'qpts')
+                self.baseflow_qpts.append(ub_q)
+                self.baseflow_grad_qpts.append(gb_q)
+                ele._baseflow_qpts = ub_q
+                ele._baseflow_grad_qpts = gb_q
 
             self.baseflow_upts.append(ub_u)
             self.baseflow_fpts.append(ub_f)
@@ -92,7 +84,7 @@ class LinearNavierStokesSystem(BaseAdvectionDiffusionSystem):
             ele._baseflow_grad_upts = gb_u
             ele._baseflow_grad_fpts = gb_f
 
-            # Setup external variables for the source terms in LNS 
+            # Source kernels run at solution points.
             ele._set_external(
                 'ub', f'in fpdtype_t[{nvars}]', value=ub_u
             )
@@ -124,7 +116,7 @@ class LinearNavierStokesSystem(BaseAdvectionDiffusionSystem):
         kdeps = k['eles/copy_fpts'] or k['eles/disu']
         g1.add_all(k['iint/con_u'], deps=kdeps)
 
-        # IMPORTANT: skip BC con_u for baseflow debug path
+        # Boundary conditions for the base field differ from perturbation BCs.
         g1.add_all(k['bcint/con_ub'], deps=kdeps)
 
         # Partial corrected gradient
@@ -152,131 +144,87 @@ class LinearNavierStokesSystem(BaseAdvectionDiffusionSystem):
         for graph in self._compute_grads_graph_baseflow(uinbank):
             self.backend.run_graph(graph)
 
+    def evalsrcmacros(self, uinoutbank):
+        # Multigrid can evaluate sources separately from the normal RHS graph.
+        if kernels := self._kernels.get(('eles/volsource', uinoutbank, None)):
+            self.compute_grads(0., uinoutbank)
+            self.backend.run_kernels(kernels)
+        super().evalsrcmacros(uinoutbank)
+
     def _init_baseflow_cache(self):
-        baseflow_soln = self._get_baseflow_soln()
-
-        # Use scratch register if available.
+        cons = self._get_baseflow_soln()
         breg = 1 if self.nregs > 1 else 0
-        saved = None
-        if breg == 0:
-            saved = self.ele_scal_upts(0)
+        saved = self.ele_scal_upts(0) if breg == 0 else None
 
-        # Load baseflow into selected register.
-        for etype, ebank in zip(self.ele_types, self.ele_banks):
-            ebank[breg].set(baseflow_soln[etype])
+        for etype, bank in zip(self.ele_types, self.ele_banks):
+            bank[breg].set(cons[etype])
+        self.compute_grads_baseflow(0., breg)
 
-        # Corrected gradients from the FR pipeline.
-        self.preproc(0.0, breg)
-        self.compute_grads_baseflow(0.0, breg)
-
-        # Pull baseflow and corrected conservative gradients.
-        bf_cons = self.ele_scal_upts(breg)
-        grad_cons = [m.get() for m in self.eles_vect_upts]
-
-        # Convert corrected gradients to primitive form for LNS kernels.
-        baseflow_upts, basegrad_upts = [], []
-        baseflow_fpts, basegrad_fpts = [], []
-        for bf, bg in zip(bf_cons, grad_cons):
-            _bf = bf.swapaxes(0, 1)
-            _bg = np.rollaxis(bg, 2)
-
-            pgrad = self.elementscls.grad_con_to_pri_ns(_bf, _bg, self.cfg)
-            # (nvars, ndims, nupts, neles) -> (ndims, nupts, nvars, neles)
-            pgrad = np.transpose(np.array(pgrad), (1, 2, 0, 3))
-
-            _bf = self.elementscls.con_to_pri(_bf, self.cfg)
-            # (nvars, nupts, neles) -> (nupts, nvars, neles)
-            _bf = np.transpose(np.array(_bf), (1, 0, 2))
-
-            baseflow_upts.append(_bf)
-            basegrad_upts.append(pgrad)
-
-        # Interpolate cached upts baseflow data to fpts for interfaces.
-        for etype, bf, bg in zip(self.ele_types, baseflow_upts, basegrad_upts):
-            m0 = self._m0[etype]
-            baseflow_fpts.append(np.einsum('ij, jkl -> ikl', m0, bf)) 
-            basegrad_fpts.append(np.einsum('ij, ljkm -> likm', m0, bg)) 
-
-        # Update placeholders in-place.
-        for ub, s in zip(self.baseflow_upts, baseflow_upts):
-            ub.set(s)
-        for ub, s in zip(self.baseflow_fpts, baseflow_fpts):
-            ub.set(s)
-        for gb, g in zip(self.baseflow_grad_upts, basegrad_upts):
-            gb.set(g)
-        for gb, g in zip(self.baseflow_grad_fpts, basegrad_fpts):
-            gb.set(g)
+        # The DNS polynomial and its FR gradient are conservative. Interpolate
+        # both to the evaluation points before applying the ideal-gas chain rule.
+        for i, etype in enumerate(self.ele_types):
+            u = cons.pop(etype)
+            g = self.eles_vect_upts[i].get()
+            targets = [
+                (self.baseflow_upts[i], self.baseflow_grad_upts[i], None),
+                (self.baseflow_fpts[i], self.baseflow_grad_fpts[i], self._m0[etype])
+            ]
+            if etype in self._m7:
+                targets.append((self.baseflow_qpts[i], self.baseflow_grad_qpts[i],
+                                self._m7[etype]))
+            for ub, gb, interp in targets:
+                pri, pgrad = self._baseflow_primitives(u, g, self.cfg, interp)
+                ub.set(pri)
+                gb.set(pgrad)
+                del pri, pgrad
 
         self.backend.wait()
-
         if saved is not None:
-            for ebank, s in zip(self.ele_banks, saved):
-                ebank[0].set(s)
+            for bank, state in zip(self.ele_banks, saved):
+                bank[0].set(state)
 
-        # Optional debug plotting hook:
-        # self._check_baseflow(baseflow_upts, basegrad_upts)
+    @staticmethod
+    def _baseflow_primitives(state, grad, cfg, interp=None):
+        if interp is not None:
+            state = np.einsum('ij,jve->ive', interp, state, optimize=True)
+            grad = np.einsum('ij,djve->dive', interp, grad, optimize=True)
 
-    def _check_baseflow(self, baseflow, basegrad):
-        # Do a plot of the baseflow and its gradients to sanity check things before we proceed with the LNS implementation.
-        import matplotlib.pyplot as plt
-        import matplotlib.tri as tri
-        ploc = self.ele_ploc_upts
-
-        mesh, soln, bgrad = [], [], []
-        for mm, ss, bg in zip(ploc, baseflow, basegrad):
-            m, s = mm.swapaxes(0, 1), ss.swapaxes(0, 1)
-            gg = bg.swapaxes(1, 2)
-            #m, s, gg = mm, ss, bg
-            print(mm.shape, ss.shape, bg.shape)
-            print(np.max(gg), np.min(gg))
-
-            mesh.append(m.reshape(2, -1))
-            soln.append(s.reshape(4, -1))
-            bgrad.append(gg.reshape(2, 4, -1))
-            #plt.scatter(m[0], m[1], c=s[1], s=20, edgecolors='none')
-
-        mesh = np.concatenate(mesh, axis=1)
-        soln = np.concatenate(soln, axis=1)
-        bgrad = np.concatenate(bgrad, axis=2)
-
-        # unique nodes only for plotting
-        m = np.unique(mesh, axis=1)
-        s = soln[1, np.unique(mesh, axis=1, return_index=True)[1]]
-        bg = bgrad[:, :, np.unique(mesh, axis=1, return_index=True)[1]]
-        print(bg.shape)
-        bg = bg[0, -1]  # 2,4,neles
-
-        plt.figure()
-        triang = tri.Triangulation(m[0], m[1])
-        plt.tricontourf(triang, s, levels=50)
-        plt.colorbar()
-        plt.savefig('baseflow.png', dpi=300)
-
-        plt.figure()
-        plt.tricontourf(triang, bg, levels=50, cmap = 'bwr')
-        plt.colorbar()
-        plt.savefig('baseflow_grad.png', dpi=300)
-        raise RuntimeError 
+        cons = state.swapaxes(0, 1)
+        if not (cons[0] > 0).all():
+            raise ValueError('Base density must be positive at evaluation points')
+        pri = np.asarray(NavierStokesElements.con_to_pri(cons, cfg))
+        if not np.isfinite(pri).all() or not (pri[-1] > 0).all():
+            raise ValueError('Base state requires finite values and positive pressure')
+        pgrad = NavierStokesElements.grad_con_to_pri(
+            cons, np.moveaxis(grad, 2, 0), cfg
+        )
+        return pri.swapaxes(0, 1), np.asarray(pgrad).transpose(1, 2, 0, 3)
 
     def _get_baseflow_soln(self):
-        """Get baseflow solution from restart input or a configured file."""
-
-        ssect = 'solver'
-        bsoln = self.cfg.getpath(ssect, 'baseflow-soln', abs=True)
-        #bpname = self.cfg.get(ssect, 'baseflow-pname', None)
-
-        #reader = NativeReader(self._mesh.fname, pname=bpname)
-        reader = NativeReader(self._mesh.fname)
+        path = self.cfg.getpath('solver', 'baseflow-soln', abs=True)
+        reader = NativeReader(self.mesh.fname, self.mesh.pname, construct_con=False)
         try:
-            return reader.load_soln(bsoln)
+            soln = reader.load_soln(path)
         finally:
             reader.close()
 
+        fields = soln['stats'].get('data', 'fields').split(',')
+        required = NavierStokesElements.convars(self.ndims, self.cfg)
+        if any(f not in fields for f in required):
+            raise ValueError(f'Base flow needs conservative fields {required}')
+        indices = [fields.index(f) for f in required]
 
-        """There should a section dealing with the situation where baseflow is provided by the configuration expression"""
-    
+        base = {}
+        for etype, (basiscls, upts) in self._bases.items():
+            state = soln.pop(etype)
+            if fields != required:
+                state = state[:, indices, :]
 
+            basis = basiscls(None, soln['config'])
+            if not np.array_equal(basis.upts, upts):
+                interp = basis.ubasis.nodal_basis_at(upts)
+                state = np.einsum('ij,jve->ive', interp, state, optimize=True)
 
-        if not self.cfg.hasopt(ssect, 'baseflow-soln'):
-            raise RuntimeError('No baseflow provided; set restart solution or '
-                               '[solver-linear-navier-stokes] baseflow-soln')
+            base[etype] = state
+
+        return base

@@ -107,14 +107,6 @@ class BaseElements:
         for i, v in enumerate(self.pri_to_con(ics, self.cfg)):
             self.scal_upts[:, i, :] = m8 @ v if m8 is not None else v
 
-        # For now, we assume initial condition is random noise 
-        if self.cfg.get('solver', 'system') == 'linear-navier-stokes':
-            self.scal_upts = 1e-4*np.random.default_rng(0).standard_normal(
-                self.scal_upts.shape
-            )
-            print(np.max(self.scal_upts), np.min(self.scal_upts))
-            #raise RuntimeError
-
     def set_ics_from_soln(self, solnmat, solncfg):
         # Recreate the existing solution basis
         solnb = self.basis.__class__(None, solncfg)

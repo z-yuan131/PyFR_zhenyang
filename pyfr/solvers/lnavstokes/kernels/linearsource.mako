@@ -1,46 +1,26 @@
 <%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
+<%include file='pyfr.solvers.lnavstokes.kernels.linearflux'/>
 
-<%pyfr:macro name='linear_source' params='t, u, ploc, src' externs='ub, gb'>
-    // Source terms for the linear solver
-    fpdtype_t rhob = ub[0];
-    fpdtype_t invrhob2 = 1.0/(rhob*rhob);
+<%pyfr:macro name='linear_source' params='q, gq, src' externs='ub, gb'>
+    fpdtype_t ir = 1/ub[0], dr = q[0], dp = q[${nvars-1}];
+    fpdtype_t divb = ${' + '.join(f'gb[{i}][{i+1}]' for i in range(ndims))};
 
-% if ndims == 2:
-    fpdtype_t rhop = u[0], up = u[1], vp = u[2], pp = u[3];
+    // Product-rule terms for the divergence form of the primitive Euler flux.
+% for j in range(ndims):
+    src[${j+1}] += q[${j+1}]*divb + (dr*gb[${j}][${nvars-1}] - dp*gb[${j}][0])*ir*ir
+                 - (${' + '.join(f'q[{i+1}]*gb[{i}][{j+1}]' for i in range(ndims))});
+% endfor
+    src[${nvars-1}] += ${c['gamma']-1}*(${' + '.join(f'q[{i+1}]*gb[{i}][{nvars-1}]' for i in range(ndims))} - dp*divb);
 
-    // Base gradients
-    fpdtype_t ub_x = gb[0][1], ub_y = gb[1][1];
-    fpdtype_t vb_x = gb[0][2], vb_y = gb[1][2];
-    fpdtype_t pb_x = gb[0][3], pb_y = gb[1][3];
-
-    // Contractions
-    fpdtype_t up_grad_u1b = up*ub_x + vp*ub_y;     
-    fpdtype_t up_grad_u2b = up*vb_x + vp*vb_y;     
-    fpdtype_t div_ub = ub_x + vb_y;                
-    fpdtype_t up_grad_pb = up*pb_x + vp*pb_y;      
-
-    src[1] += -up_grad_u1b + rhop*invrhob2*pb_x;
-    src[2] += -up_grad_u2b + rhop*invrhob2*pb_y;
-    src[3] += -(${c['gamma']} - 1.0)*(pp*div_ub + up_grad_pb);
-% elif ndims == 3:
-    fpdtype_t rhop = u[0], up = u[1], vp = u[2], wp = u[3], pp = u[4];
-
-    // Base gradients
-    fpdtype_t ub_x = gb[0][1], ub_y = gb[1][1], ub_z = gb[2][1];
-    fpdtype_t vb_x = gb[0][2], vb_y = gb[1][2], vb_z = gb[2][2];
-    fpdtype_t wb_x = gb[0][3], wb_y = gb[1][3], wb_z = gb[2][3];
-    fpdtype_t pb_x = gb[0][4], pb_y = gb[1][4], pb_z = gb[2][4];
-
-    // Contractions
-    fpdtype_t up_grad_u1b = up*ub_x + vp*ub_y + wp*ub_z;   
-    fpdtype_t up_grad_u2b = up*vb_x + vp*vb_y + wp*vb_z;   
-    fpdtype_t up_grad_u3b = up*wb_x + vp*wb_y + wp*wb_z;   
-    fpdtype_t div_ub = ub_x + vb_y + wb_z;                
-    fpdtype_t up_grad_pb = up*pb_x + vp*pb_y + wp*pb_z;    
-
-    src[1] += -up_grad_u1b + rhop*invrhob2*pb_x;
-    src[2] += -up_grad_u2b + rhop*invrhob2*pb_y;
-    src[3] += -up_grad_u3b + rhop*invrhob2*pb_z;
-    src[4] += -(${c['gamma']} - 1.0)*(pp*div_ub + up_grad_pb);
-% endif
+    fpdtype_t mu, dmu, tau[${ndims}][${ndims}], dtau[${ndims}][${ndims}];
+    ${pyfr.expand('linear_viscosity', 'q', 'mu', 'dmu')};
+    ${pyfr.expand('linear_stress', 'gq', 'mu', 'dmu', 'tau', 'dtau')};
+% for i, j in pyfr.ndrange(ndims, ndims):
+    // (div tau)/rho = div(tau/rho) + tau.grad(rho)/rho^2.
+    src[${j+1}] += ir*ir*(dtau[${i}][${j}]*gb[${i}][0]
+                 + tau[${i}][${j}]*(gq[${i}][0] - 2*dr*ir*gb[${i}][0]));
+    // Pressure production from viscous dissipation, (gamma - 1)*tau:grad(u).
+    src[${nvars-1}] += ${c['gamma']-1}*(dtau[${i}][${j}]*gb[${i}][${j+1}]
+                                           + tau[${i}][${j}]*gq[${i}][${j+1}]);
+% endfor
 </%pyfr:macro>

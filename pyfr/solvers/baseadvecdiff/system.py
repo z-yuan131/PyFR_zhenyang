@@ -84,6 +84,10 @@ class BaseAdvectionDiffusionSystem(BaseAdvectionSystem):
             ldeps = deps(l, 'eles/tgradcoru_upts')
             g2.add(l, deps=ldeps)
 
+        # Sources using the physical gradients must precede in-place fluxes.
+        for l in k['eles/volsource']:
+            g2.add(l, deps=deps(l, 'eles/tdisf_fused', 'eles/gradcoru_upts'))
+
         # Interpolate these gradients to the flux points
         for l in k['eles/gradcoru_fpts']:
             ldeps = deps(l, 'eles/tdisf_fused', 'eles/gradcoru_upts')
@@ -118,11 +122,12 @@ class BaseAdvectionDiffusionSystem(BaseAdvectionSystem):
                 ldeps = deps(l, 'eles/gradcoru_fpts')
             else:
                 ldeps = deps(l, 'eles/gradcoru_upts')
-            g2.add(l, deps=ldeps)
+            g2.add(l, deps=ldeps + deps(l, 'eles/volsource'))
 
         # Compute the transformed divergence of the partially corrected flux
         for l in k['eles/tdivtpcorf']:
-            g2.add(l, deps=deps(l, 'eles/tdisf', 'eles/tdisf_fused'))
+            g2.add(l, deps=deps(l, 'eles/tdisf', 'eles/tdisf_fused',
+                                'eles/volsource'))
 
         kgroup = [
             k['eles/tgradpcoru_upts'], k['eles/tgradcoru_upts'],
@@ -130,7 +135,7 @@ class BaseAdvectionDiffusionSystem(BaseAdvectionSystem):
             k['eles/gradcoru_fpts'], k['eles/gradcoru_qpts'],
             k['eles/qptsu'], k['eles/tdisf'], k['eles/tdivtpcorf']
         ]
-        for ks in zip_longest(*kgroup):
+        for *ks, src in zip_longest(*kgroup, k['eles/volsource']):
             # Flux-AA on; inputs to tdisf and tdivtpcorf are from quad pts
             if k['eles/qptsu']:
                 subs = [
@@ -153,7 +158,8 @@ class BaseAdvectionDiffusionSystem(BaseAdvectionSystem):
                      (ks[4], 'b'), (ks[7], 'f'), (ks[8], 'b')],
                 ]
 
-            self._group(g2, ks, subs=subs)
+            subs[0].append((src, 'gradu'))
+            self._group(g2, [*ks[:4], src, *ks[4:]], subs=subs)
 
         g2.commit()
 

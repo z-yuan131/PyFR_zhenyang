@@ -1,4 +1,7 @@
-<%inherit file='base'/>
 <%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
-<%include file='pyfr.solvers.lnavstokes.kernels.linearsource'/>
-<%pyfr:alias name='linsource' func='linear_source'/>
+
+<%pyfr:macro name='linsource' params='t, u, ploc, src' externs='vsrc'>
+% for j in range(nvars):
+    src[${j}] += vsrc[${j}];
+% endfor
+</%pyfr:macro>

@@ -1,5 +1,3 @@
-import numpy as np
-
 from pyfr.solvers.baseadvecdiff import BaseAdvectionDiffusionElements
 from pyfr.solvers.euler.elements import BaseFluidElements
 
@@ -31,31 +29,35 @@ class LinearNavierStokesElements(BaseFluidElements, BaseAdvectionDiffusionElemen
     def diff_con_to_pri(cons, diff_cons, cfg):
         return list(diff_cons)
 
-    @staticmethod
-    def grad_con_to_pri_ns(cons, grad_cons, cfg):
-        rho, *rhouvw = cons[:-1]
-        grad_rho, *grad_rhouvw, grad_E = grad_cons
-
-        # Divide momentum components by ρ
-        uvw = [rhov / rho for rhov in rhouvw]
-
-        # Velocity gradients: ∇u⃗ = 1/ρ·[∇(ρu⃗) - u⃗ ⊗ ∇ρ]
-        grad_uvw = [(grad_rhov - v*grad_rho) / rho
-                    for grad_rhov, v in zip(grad_rhouvw, uvw)]
-
-        # Pressure gradient: ∇p = (γ - 1)·[∇E - 1/2*(u⃗·∇(ρu⃗) - ρu⃗·∇u⃗)]
-        gamma = cfg.getfloat('constants', 'gamma')
-        grad_p = grad_E - 0.5*(np.einsum('ijk,iljk->ljk', uvw, grad_rhouvw) +
-                               np.einsum('ijk,iljk->ljk', rhouvw, grad_uvw))
-        grad_p *= (gamma - 1)
-
-        return [grad_rho, *grad_uvw, grad_p]
-
     def _external_for_region(self, region):
-        return self._external_vals
+        vals = self._external_vals
+        if 'flux' in self.antialias:
+            vals = vals | {'ub': self._baseflow_qpts,
+                           'gb': self._baseflow_grad_qpts}
+        return {name: self._slice_mat(value, region)
+                for name, value in vals.items()}
 
-    def set_backend(self, *args, **kwargs):
-        super().set_backend(*args, **kwargs)
+    def _setup_linear_source(self, nonce):
+        # Save the source before the volume flux reuses the physical gradients.
+        source = self._be.matrix((self.nupts, self.nvars, self.neles),
+                                 tags={'align'}, extent=nonce + 'linear_source')
+        self._set_external('vsrc', f'in fpdtype_t[{self.nvars}]', source)
+        self.add_src_macro('pyfr.solvers.baseadvec.kernels.linsource', 'linsource', {})
+        self._be.pointwise.register(f'{self._kprefix}.volsource')
+        tplargs = dict(ndims=self.ndims, nvars=self.nvars,
+                       c=self.cfg.items_as('constants', float),
+                       visc_corr=self.cfg.get('solver', 'viscosity-correction', 'none'))
+        self.kernels['volsource'] = lambda uin: self._be.kernel(
+            'volsource', tplargs=tplargs, dims=[self.nupts, self.neles],
+            u=self.scal_upts[uin], gradu=self._grad_upts, source=source,
+            extrns=self._external_args, **self._external_vals
+        )
+
+    def set_backend(self, backend, nscalupts, nonce, linoff):
+        super().set_backend(backend, nscalupts, nonce, linoff)
+
+        if self.cfg.get('solver', 'system') == 'linear-navier-stokes':
+            self._setup_linear_source(nonce)
 
         if self.basis.order == 0:
             return

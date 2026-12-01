@@ -13,7 +13,7 @@
         fpdtype_t column[${ndims}][${nvars}] = {{0}}, cs[${nvars}] = {0};
         eq[${b}] = 1;
         ${pyfr.expand('direct_viscous_flux', 'eq', 'gzero', 'column')};
-        ${pyfr.expand('direct_source', '0', 'eq', '0', 'cs')};
+        ${pyfr.expand('direct_source', 'eq', 'gzero', 'cs')};
         s[${b}] = ${' + '.join(f'column[{j}][{a}]*gz[{j}][{a}]' for j,a in pyfr.ndrange(ndims,nvars))}
                   + ${' + '.join(f'cs[{a}]*z[{a}]' for a in range(nvars))};
     }

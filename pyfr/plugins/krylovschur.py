@@ -260,7 +260,12 @@ class KrylovSchurRCISession:
         vals = self._vals[self._selected].copy()
         if not return_eigenvectors:
             return vals
-        vecs = self._v[:, :self._m] @ self._coeff[:, self._selected]
+        # A complex matmul would promote the entire distributed real basis.
+        basis = self._v[:, :self._m]
+        coeff = self._coeff[:, self._selected]
+        vecs = np.empty((self.nloc, self.nconv), dtype=complex)
+        vecs.real = basis @ coeff.real
+        vecs.imag = basis @ coeff.imag
         for j in range(vecs.shape[1]):
             vecs[:, j] /= self._norm(vecs[:, j])
         return vals, vecs
@@ -350,9 +355,8 @@ class KrylovSchurPlugin(BaseSolverPlugin):
         self._state_path = os.path.join(basedir,
                                        f'{basename}.state.rank{self._rank}.npz')
         self._ele_types = list(intg.system.ele_types)
-        self._emap = intg.system.ele_map
         self._banks = intg.system.ele_banks
-        self._convars = list(first(self._emap.values()).convars)
+        self._convars = list(first(intg.system.ele_map.values()).convars)
         self._parts = []
         for etype, b in zip(self._ele_types, self._banks):
             shape = b[getattr(intg, '_idxcurr', 0)].ioshape
@@ -407,7 +411,7 @@ class KrylovSchurPlugin(BaseSolverPlugin):
             data[etype] = np.concatenate(modes, axis=1)
             off += n
             if etype in intg.system.mesh.eidxs:
-                shapes[etype] = (2*self.nvars*count, self._emap[etype].nupts)
+                shapes[etype] = (2*self.nvars*count, shape[0])
                 eidxs[etype] = intg.system.mesh.eidxs[etype]
         self._vecs_writer.set_shapes_eidxs(shapes, eidxs)
         fields = [f'ev{j}_{part}_{v}' for j in range(count)
@@ -480,7 +484,8 @@ class KrylovSchurPlugin(BaseSolverPlugin):
         self._done = self._session.done
         if self._done:
             if self._abort_when_done:
-                intg.plugin_abort('Krylov-Schur checkpoint is already complete')
+                intg.plugin_abort('Krylov-Schur checkpoint is already complete',
+                                  successful=True)
         elif self._session.needs_operator:
             self._set_stepper_vector(intg, self._session._get_requested_x())
         else:
@@ -507,7 +512,8 @@ class KrylovSchurPlugin(BaseSolverPlugin):
             self._save_results(intg)
             if self._abort_when_done:
                 intg.plugin_abort(f'Krylov-Schur finished '
-                                  f'({self._session.nconv} converged)')
+                                  f'({self._session.nconv} converged)',
+                                  successful=True)
         else:
             self._set_stepper_vector(intg, out['x'])
         if (self._state_write_every and

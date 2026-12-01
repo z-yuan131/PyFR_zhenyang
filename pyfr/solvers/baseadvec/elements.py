@@ -101,12 +101,6 @@ class BaseAdvectionElements(BaseElements):
             out=self.scal_upts[fout], beta=float(self.basis.order > 0)
         )
 
-        # If linear solver
-        if self.cfg.get('solver', 'system') == 'linear-navier-stokes':
-            mod, name = 'pyfr.solvers.baseadvec.kernels.linsource', 'linsource'
-            tplargs = {'c': self.cfg.items_as('constants', float)}
-            self.add_src_macro(mod, name, tplargs, ploc=False, soln=True)
-
         def copy_soln(uin):
             if self._soln_in_src_macros:
                 return self._be.kernel('copy', self._scal_upts_cpy,

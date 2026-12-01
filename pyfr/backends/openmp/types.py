@@ -84,10 +84,11 @@ class OpenMPGraph(base.Graph):
     def add_mpi_req(self, req, deps=[]):
         super().add_mpi_req(req, deps)
 
-        rra = OpenMPRegularRunArgs(fun=mpi.funcs.Start, args=mpi.addrof(req))
-        kra = OpenMPKRunArgs(ktype=OpenMPKRunArgs.KTYPE_REGULAR, r=rra)
-
-        self.kins[len(self.klist)].append(kra)
+        # run() starts all requests without dependencies before the kernels.
+        if deps:
+            rra = OpenMPRegularRunArgs(fun=mpi.funcs.Start, args=mpi.addrof(req))
+            kra = OpenMPKRunArgs(ktype=OpenMPKRunArgs.KTYPE_REGULAR, r=rra)
+            self.kins[len(self.klist)].append(kra)
 
     def _group_splits(self, kerns, kranges):
         nblocks = self._get_nblocks([ix for k in kerns for ix in kranges[k]])
@@ -201,6 +202,8 @@ class OpenMPGraph(base.Graph):
             if i not in self.kskip:
                 rlist.append(k.runargs)
 
+        # Requests can be scheduled immediately after the final kernel.
+        rlist.extend(self.kins.get(len(self.klist), ()))
         self._runlist = make_array(rlist)
 
     def run(self):
@@ -208,7 +211,8 @@ class OpenMPGraph(base.Graph):
         self._startall(self.mpi_root_reqs)
 
         # Run the kernels (including MPI_Start requests)
-        self.backend.krunner(len(self._runlist), self._runlist)
+        if self._runlist is not None:
+            self.backend.krunner(len(self._runlist), self._runlist)
 
         # Wait for all of the MPI requests to finish
         self._waitall(self.mpi_reqs)
