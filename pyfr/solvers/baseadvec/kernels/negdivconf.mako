@@ -4,7 +4,6 @@
     <%include file='${mod}'/>
 % endfor
 
-#include <stdio.h>
 
 
 

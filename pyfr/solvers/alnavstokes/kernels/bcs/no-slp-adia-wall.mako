@@ -1,7 +1,6 @@
 <%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
 <%include file='pyfr.solvers.alnavstokes.kernels.bcs.common'/>
 
-#include <stdio.h>
 
 
 <%pyfr:macro name='bc_rsolve_state' params='ul, nl, ur' externs='ploc, t'>

@@ -1,6 +1,5 @@
 <%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
 
-#include <stdio.h>
 
 
 <%pyfr:macro name='inviscid_flux' params='s, f' externs='ub'>

@@ -7,7 +7,6 @@
 <%include file='pyfr.solvers.alnavstokes.kernels.bcs.${bccfluxstate}'/>
 % endif
 
-#include <stdio.h>
 
 
 <%pyfr:kernel name='bccflux' ndim='1'
