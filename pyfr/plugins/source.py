@@ -5,6 +5,14 @@ from pyfr.plugins.base import BaseSolverPlugin
 from pyfr.util import first
 
 
+def source_expressions(cfg, cfgsect, convars):
+    subs = cfg.items('constants')
+    subs |= dict(x='ploc[0]', y='ploc[1]', z='ploc[2]')
+    subs |= dict(abs='fabs', pi=math.pi)
+    subs |= {v: f'u[{i}]' for i, v in enumerate(convars)}
+    return [cfg.getexpr(cfgsect, v, subs=subs) for v in convars]
+
+
 class SourcePlugin(BaseSolverPlugin):
     name = 'source'
     systems = ['*']
@@ -15,13 +23,7 @@ class SourcePlugin(BaseSolverPlugin):
         super().__init__(intg, cfgsect)
 
         convars = first(intg.system.ele_map.values()).convars
-
-        subs = self.cfg.items('constants')
-        subs |= dict(x='ploc[0]', y='ploc[1]', z='ploc[2]')
-        subs |= dict(abs='fabs', pi=math.pi)
-        subs |= {v: f'u[{i}]' for i, v in enumerate(convars)}
-
-        src_exprs = [self.cfg.getexpr(cfgsect, v, subs=subs) for v in convars]
+        src_exprs = source_expressions(self.cfg, cfgsect, convars)
 
         ploc_in_src = any(re.search(r'\bploc\b', ex) for ex in src_exprs)
         soln_in_src = any(re.search(r'\bu\b', ex) for ex in src_exprs)

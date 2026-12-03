@@ -117,7 +117,7 @@ class LinearNavierStokesElements(BaseFluidElements, BaseAdvectionDiffusionElemen
         elif 'flux' in self.antialias:
             if c in r:
                 tdisf.append(lambda: self._be.kernel(
-                    'tflux', tplargs=tplargs | {'ktype': 'curved'},
+                    'tflux', tplargs=tplargs | {'ktype': 'curved-qpts'},
                     dims=[self.nqpts, r[c]], u=s(self._scal_qpts, c),
                     f=s(self._vect_qpts, c), artvisc=s(av, c),
                     smats=self.curved_smat_at('qpts'),
@@ -126,7 +126,7 @@ class LinearNavierStokesElements(BaseFluidElements, BaseAdvectionDiffusionElemen
                 ))
             if l in r:
                 tdisf.append(lambda: self._be.kernel(
-                    'tflux', tplargs=tplargs | {'ktype': 'linear'},
+                    'tflux', tplargs=tplargs | {'ktype': 'linear-qpts'},
                     dims=[self.nqpts, r[l]], u=s(self._scal_qpts, l),
                     f=s(self._vect_qpts, l), artvisc=s(av, l),
                     verts=self.ploc_at('linspts', l), upts=self.qpts,

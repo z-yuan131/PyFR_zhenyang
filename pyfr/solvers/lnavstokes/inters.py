@@ -94,10 +94,9 @@ class BaseflowBCInters:
 
         be.pointwise.register('pyfr.solvers.lnavstokes.kernels.bcconub')
         wall = self.type == 'no-slp-adia-wall'
-        conservative = cfg.get('solver', 'system') == 'linear-navier-stokes'
         self.kernels['con_ub'] = lambda: self._be.kernel(
             'bcconub', dims=[self.ninterfpts],
-            tplargs=dict(nvars=self.nvars, wall=wall, conservative=conservative),
+            tplargs=dict(nvars=self.nvars, wall=wall),
             ulin=self._scal_lhs, ulout=self._comm_lhs
         )
         if wall:

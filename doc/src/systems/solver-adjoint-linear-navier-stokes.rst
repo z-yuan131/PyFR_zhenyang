@@ -13,8 +13,10 @@ The stored fields ``rho,u,v[,w],p`` are the components of the Chu adjoint
 flow state, and no positivity condition applies to them.  A native
 compressible NS solution supplies the frozen baseflow through the usual
 ``baseflow-soln`` option or the optional final ``pyfr run`` argument.
-The input baseflow is converted from conservative to primitive variables
-before its corrected primitive gradients are evaluated.
+The direct and adjoint solvers reconstruct the same frozen coefficients.
+They interpolate the conservative baseflow and its corrected gradients
+to the evaluation points before converting them to primitive variables
+and gradients.
 
 Mathematical definition
 -----------------------
@@ -70,8 +72,12 @@ The direct viscous and source coefficient macros are shared through
 PyFR macro aliases.  Columns of these linear expressions give their
 transpose action; this avoids a second manually expanded set of
 viscous equations.  The compiler specializes the basis-vector calls.
-A source buffer populated in ``tflux`` is consumed by the standard
-``negdivconf`` source machinery after flux differentiation.
+With ``anti-alias = flux``, PyFR evaluates volume fluxes on the element
+quadrature grid. It evaluates the adjoint volume source separately at
+solution points using the corrected physical gradients there. With
+anti-aliasing off, the flux and source share the solution-point flux
+evaluation. In both paths the source enters the RHS after flux
+differentiation.
 
 Scope and boundary conditions
 -----------------------------
@@ -79,9 +85,18 @@ Scope and boundary conditions
 * Both 2D and 3D use native pointwise kernels, with the standard FR/LDG
   gradient, flux, interface and MPI pipeline.  Constant viscosity and
   Sutherland viscosity use the corresponding direct coefficients.
-* Polynomial order must be at least 1.  Anti-aliasing, solution filtering,
-  shock capturing, and additional user source terms are rejected rather
-  than silently treated as having no adjoint.
+* Use polynomial order 1 or higher and set ``anti-alias`` to ``none`` or
+  ``flux``. Flux anti-aliasing uses the same element quadrature rules as
+  the direct run. Use ``shock-capturing = none`` and disable solution
+  filtering.
+* A ``[solver-plugin-source]`` sponge can be copied from the direct case
+  when it multiplies every perturbation by the same real, time-independent
+  scalar profile. For a profile named ``sigma``, write
+  ``rho = -rho * %(sigma)s``, and use the same expression with the
+  corresponding field for ``u``, ``v``, ``w`` (in 3D), and ``p``.
+  The scalar commutes with the Chu metric, so its sign stays the same
+  in increasing reverse time. State-coupled and time-dependent user
+  sources require their own adjoint.
 * ``riemann-solver = rusanov`` is required.  Reverse-time characteristic
   speeds are used with positive numerical dissipation.
 * ``no-slp-adia-wall`` enforces zero adjoint velocity and zero normal
@@ -142,7 +157,11 @@ and use separate output paths::
     basedir = ./adjoint_out
     basename = adjoint_lns
 
-Create the output directory before running.  Existing constants,
+Create the output directory before running. Give the adjoint
+``[solver-plugin-krylovschur]`` and ``[soln-plugin-writer]`` separate
+output paths from their direct-run counterparts so that the modes,
+checkpoints and restart snapshots can be kept together for each run.
+Existing constants,
 spatial discretization settings, homogeneous supported boundary
 sections, and baseflow remain required.  The sampling interval and time
 step must be appropriate for the physical case.  The end time must
@@ -151,16 +170,10 @@ allow enough complete operator applications for convergence.
 Verification
 ------------
 
-``pyfr/tests/test_adjoint_lns.py`` checks Chu coordinate equivalence,
-metric inversion, compiled nonuniform-baseflow adjoint coefficients in
-2D/3D with constant/Sutherland viscosity, reverse characteristics, and
-the weighted adiabatic wall condition.  Generated OpenMP tests are
-optional and enabled with ``PYFR_TEST_OPENMP_CC``; use
-``PYFR_TEST_OPENMP_CFLAGS`` for platform-specific compiler flags and set
-``PYFR_XSMM_LIBRARY_PATH`` when necessary.
+The flux anti-aliasing regression evaluates the OpenMP RHS on a periodic
+manufactured shear flow against its analytic adjoint, including the case
+with spatially varying damping. The sponge tests exercise the supported
+source expressions. With the OpenMP backend and LIBXSMM available, run
+from the repository root::
 
-The nonuniform coefficient test compares flux divergence plus source
-against an independently assembled continuous formal-adjoint
-expression, using finite differences in physical space.  This checks
-the continuous operator algebra; it is not a test of exact discrete
-adjointness, farfield independence, or converged eigenvalue sensitivity.
+    python -m unittest pyfr.tests.test_adjoint_antialias pyfr.tests.test_adjoint_sponge

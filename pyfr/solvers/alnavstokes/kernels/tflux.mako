@@ -39,7 +39,9 @@
     ${pyfr.expand('viscous_flux_add', 'u', gradu, 'ftemp')};
     ${pyfr.expand('artificial_viscosity_add', gradu, 'ftemp', 'artvisc')};
 
+% if 'qpts' not in ktype:
     ${pyfr.expand('adjoint_source', 'u', gradu, 'ftemp', 'asrc')};
+% endif
 
     // Transform the fluxes
 % for i, j in pyfr.ndrange(ndims, nvars):
