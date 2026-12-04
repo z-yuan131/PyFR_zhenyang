@@ -6,6 +6,8 @@ it must not be replaced by the last Hessenberg entry.
 """
 
 import hashlib
+import json
+import math
 import os
 from pathlib import Path
 
@@ -336,13 +338,14 @@ class KrylovSchurPlugin(BaseSolverPlugin):
         self._sample_dt = self.cfg.getfloat(cfgsect, 'sample-dt')
         if not np.isfinite(self._sample_dt) or self._sample_dt <= 0:
             raise ValueError('sample-dt must be positive and finite')
-        if self._sample_dt <= self.tol:
-            raise ValueError('sample-dt must exceed the plugin time tolerance')
-        if self.cfg.get('solver-time-integrator', 'controller') != 'none':
-            raise ValueError('Krylov-Schur requires a fixed-step controller (none)')
+        if self._sample_dt < max(math.ulp(intg.tcurr), math.ulp(intg.tend)):
+            raise ValueError('sample-dt is below the resolution of the simulation clock')
+        self._adaptive = intg.controller_name == 'pi'
+        if self._sample_dt <= (intg.dtmin if self._adaptive else self.tol):
+            raise ValueError('sample-dt must exceed the scheduler time tolerance')
         if self.cfg.getint('soln-filter', 'nsteps', 0):
             raise ValueError('Krylov-Schur requires soln-filter nsteps = 0')
-        self.tout_last = intg.tcurr
+        self._next_sample = intg.tcurr
         intg.call_plugin_dt(intg.tcurr, self._sample_dt)
         self._abort_when_done = self.cfg.getbool(cfgsect, 'abort-when-done', True)
         basedir = self.cfg.getpath(cfgsect, 'basedir', '.', abs=True)
@@ -374,14 +377,17 @@ class KrylovSchurPlugin(BaseSolverPlugin):
         self._session = None
         self._done = False
         self._last_state_write_step = intg.nacptsteps
-        if intg.isrestart and self._resume:
+
+    def on_restart(self, intg):
+        if self._resume:
             if not self._comm.allreduce(os.path.exists(self._state_path),
                                         op=mpi.LAND):
                 raise RuntimeError('Krylov-Schur resume requires a checkpoint on every rank')
             self._restore_state(intg)
+            self._next_sample = intg.tcurr + self._sample_dt
         else:
-            # Also initialize at the first callback of a fresh restart run.
-            self.tout_last -= self._sample_dt
+            # Start a fresh basis at the snapshot time, before the first step.
+            self(intg)
 
     def _pack_reg(self, ridx):
         arrays = [b[ridx].get().reshape(-1) for b in self._banks]
@@ -395,6 +401,10 @@ class KrylovSchurPlugin(BaseSolverPlugin):
             b[ridx].set(xloc[off:off + n].reshape(shape))
             off += n
         intg._invalidate_caches()
+        if self._adaptive:
+            # The previous error estimate belongs to a different Krylov vector.
+            intg._dt = self.cfg.getfloat('solver-time-integrator', 'dt')
+            intg._errprev = 1.0
 
     def _save_results(self, intg):
         vals, vecs = self._session.extract(return_eigenvectors=True)
@@ -444,11 +454,24 @@ class KrylovSchurPlugin(BaseSolverPlugin):
         rng = np.random.default_rng(1234 + self._rank)
         return rng.standard_normal(self._nloc)
 
+    def _time_integration(self):
+        """Effective settings of the numerical propagator stored in the basis."""
+        sect = 'solver-time-integrator'
+        settings = {k: self.cfg.get(sect, k) for k in ('controller', 'scheme')}
+        numeric = ['dt', 'dt-min']
+        if settings['controller'] == 'pi':
+            settings['errest-norm'] = self.cfg.get(sect, 'errest-norm')
+            numeric += ['atol', 'rtol', 'dt-max', 'pi-alpha', 'pi-beta',
+                        'safety-fact', 'min-fact', 'max-fact']
+        settings.update((k, self.cfg.getfloat(sect, k)) for k in numeric)
+        return settings
+
     def _save_state(self, intg):
         self._session.save_state(
             self._state_path, tcurr=intg.tcurr, nacptsteps=intg.nacptsteps,
             metadata=dict(plugin_engine='krylov-schur',
                           sample_dt=self._sample_dt,
+                          time_integration=json.dumps(self._time_integration()),
                           mesh_uuid=str(intg.mesh_uuid),
                           layout=self._layout))
         self._last_state_write_step = intg.nacptsteps
@@ -457,11 +480,15 @@ class KrylovSchurPlugin(BaseSolverPlugin):
         error = None
         try:
             with np.load(self._state_path, allow_pickle=False) as data:
+                saved_time = float(data['tcurr'])
+                time_tol = (2*max(math.ulp(saved_time), math.ulp(intg.tcurr))
+                            if 'time_integration' in data else self.tol)
                 if (str(data['plugin_engine']) != 'krylov-schur' or
                         str(data['mesh_uuid']) != str(intg.mesh_uuid) or
                         str(data['layout']) != self._layout or
                         float(data['sample_dt']) != self._sample_dt or
-                        abs(float(data['tcurr']) - intg.tcurr) > self.tol):
+                        not math.isclose(saved_time, intg.tcurr, rel_tol=0,
+                                         abs_tol=time_tol)):
                     raise ValueError('operator, mesh, layout, or time mismatch')
                 if (int(data['nloc']) != self._nloc or
                         int(data['nglob']) != self._nglob):
@@ -474,6 +501,16 @@ class KrylovSchurPlugin(BaseSolverPlugin):
                     which = which.decode()
                 if int(data['k']) != self._k or which != self._which:
                     raise ValueError('n-eigs or which mismatch')
+                current = self._time_integration()
+                if 'time_integration' in data:
+                    saved = json.loads(str(data['time_integration']))
+                    changed = sorted(k for k in current.keys() | saved.keys()
+                                     if current.get(k) != saved.get(k))
+                    if changed:
+                        raise ValueError(f'Time integration changed: {", ".join(changed)}')
+                elif current['controller'] != 'none':
+                    # Checkpoints predating PI support used a fixed-step controller.
+                    raise ValueError('Legacy checkpoint requires fixed-step integration')
         except Exception as exc:
             error = str(exc)
         errors = self._comm.allgather(error)
@@ -492,8 +529,19 @@ class KrylovSchurPlugin(BaseSolverPlugin):
             raise RuntimeError('Checkpoint has no pending operator request')
 
     def __call__(self, intg):
-        if self._done or intg.tcurr - self.tout_last < self._sample_dt - self.tol:
+        if self._done:
             return
+        target = self._next_sample
+        roundoff = 2*max(math.ulp(target), math.ulp(intg.tcurr))
+        # Preserve the fixed-step timing tolerance used by the other plugins.
+        tol = roundoff if self._adaptive else max(roundoff, self.tol)
+        if intg.tcurr < target - tol:
+            return
+        # A PI step just shy of a scheduled stop can have another step to go.
+        if self._adaptive and intg.tcurr < target and intg.tcurr not in intg.tlist:
+            return
+        if intg.tcurr > target + tol:
+            self._missed_sample(intg)
         if self._session is None:
             self._session = self._session_cls(
                 self._nloc, self._nglob, k=self._k, which=self._which,
@@ -506,7 +554,7 @@ class KrylovSchurPlugin(BaseSolverPlugin):
         if self._rank == self._root:
             print(f'Krylov-Schur: time={intg.tcurr}, '
                   f'state={out["state"]}', flush=True)
-        self.tout_last = intg.tcurr
+        self._next_sample = intg.tcurr + self._sample_dt
         self._done = out['state'] == 'done'
         if self._done:
             self._save_results(intg)
@@ -521,6 +569,15 @@ class KrylovSchurPlugin(BaseSolverPlugin):
                 self._state_write_every):
             self._save_state(intg)
 
+    def _missed_sample(self, intg):
+        raise RuntimeError(f'Missed Krylov-Schur sample at {self._next_sample} '
+                           f'(solver time {intg.tcurr}). Align output times '
+                           'with sample-dt or reduce dt-min.')
+
     def finalise(self, intg):
         super().finalise(intg)
         self._vecs_writer.flush()
+        # The scheduler can merge the final stop with a nearby writer event.
+        if (not self._done and not intg._abort and
+                self._next_sample <= intg.tend and intg.tcurr >= intg.tlist[-1]):
+            self._missed_sample(intg)

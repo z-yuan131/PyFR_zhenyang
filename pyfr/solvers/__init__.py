@@ -13,4 +13,12 @@ def get_solver(backend, mesh, initsoln, cfg):
     systemcls = subclass_where(BaseSystem, name=cfg.get('solver', 'system'))
 
     # Combine with an integrator to yield the solver
-    return get_integrator(backend, systemcls, mesh, initsoln, cfg)
+    solver = get_integrator(backend, systemcls, mesh, initsoln, cfg)
+
+    # Let plugins restore their state after the controller reads the snapshot.
+    if initsoln is not None:
+        for plugin in solver.plugins:
+            if on_restart := getattr(plugin, 'on_restart', None):
+                on_restart(solver)
+
+    return solver
