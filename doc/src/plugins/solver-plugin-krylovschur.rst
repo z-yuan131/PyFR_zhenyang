@@ -27,7 +27,7 @@ Example::
     basedir = .
     basename = stability
     abort-when-done = true
-    state-write-every = 0
+    dt-write = 0
     resume = false
 
 Algorithm
@@ -97,11 +97,12 @@ perturbation amplitudes and the desired eigenvalue accuracy::
     sample-dt = 10
     # Keep the remaining Krylov options from the case.
 
-Each requested vector starts with the configured ``dt`` and fresh PI
-error history, including after a checkpoint restart. The plugin registers
-the sample times with PyFR's event scheduler. The standard PI controller
-chooses the internal steps and retries rejected steps. Only a full
-sampling interval contributes a column to the Krylov basis.
+Each newly requested vector starts with the configured ``dt`` and fresh PI
+error history. When resuming partway through a sampling interval, the
+controller continues with its saved step size and error history. The
+plugin registers sample and checkpoint times with PyFR's event scheduler.
+The PI controller chooses the internal steps and retries rejected steps.
+Only a full sampling interval contributes a column to the Krylov basis.
 
 PyFR can merge output times within ``dt-min``, and its controller can step
 past a target if the remaining gap is smaller than ``dt-min``. The plugin
@@ -133,27 +134,49 @@ restart count, and converged residual estimates.
 Checkpointing
 -------------
 
-``state-write-every`` defaults to 0 (disabled); a positive value writes a
-rank-local checkpoint at an operator-exchange boundary after at least
-that many accepted solver steps.  Files are named
-``<basename>.state.rank<rank>.npz`` and replaced atomically.  The saved
-pending input vector, real basis, projected matrix, counters, and results
-allow continuation across Schur restarts.
+``dt-write`` sets the checkpoint interval in physical simulation time for
+both fixed and adaptive stepping. Its default is 0, which disables
+time-based checkpoints. ``sample-dt`` independently sets the duration of
+one propagator application. A checkpoint can fall partway through an
+application. For reproducible sampling, setting ``dt-write`` to a multiple
+of ``sample-dt`` avoids adding intermediate Runge--Kutta stops.
 
-Restart PyFR from a solution snapshot at the same physical time with
-``resume = true``.  All rank files must be present and agree with the
-solution time, mesh, partition layout, sampling interval, requested mode
-count, and selection criterion.  Keep the baseflow, physical parameters,
-and integration settings unchanged. New checkpoints also verify the
-scheme, controller, step settings, and adaptive tolerances on resume.
+For example, the following settings sample every 10 simulation time units
+and save both the basis and the perturbation field every 50. Add these
+options to the corresponding sections of the case configuration.
+
+.. code-block:: ini
+
+    [solver-plugin-krylovschur]
+    sample-dt = 10
+    dt-write = 50
+
+    [soln-plugin-writer]
+    basename = restart_{t:.2f}
+    dt-out = 50
+    async-timeout = 0
+
+PyFR writes one ``<basename>.state.rank<rank>.npz`` file per rank. Each
+checkpoint atomically replaces the previous file on that rank. Set the
+solution writer's ``dt-out`` to ``dt-write``, or to a divisor of it, to keep a
+matching full-domain ``.pyfrs`` snapshot for every checkpoint.
+Output times are counted from ``tstart``. If the stepper crosses a checkpoint
+time by up to ``dt-min``, both files record the actual accepted time.
+
+To resume, set ``resume = true`` and restart PyFR from the snapshot with the
+same simulation time as the rank files. At a sample boundary the plugin
+reinstalls the pending Krylov vector. Between boundaries it continues the
+partially advanced perturbation to its original sample time. All rank files
+must be present and agree with the solution time, mesh, partition layout,
+sampling interval, requested mode count, and selection criterion. Use the
+same baseflow, physical parameters, and integration settings. New
+checkpoints verify the scheme, controller, step settings, and adaptive
+tolerances on resume.
 Legacy fixed-step bases can be resumed with fixed stepping. Start a new
 basis when switching from fixed to adaptive integration.
+Mid-interval checkpoints require a solver version that supports ``dt-write``.
 
-With variable steps the number of accepted steps per sample can change.
-For a matching checkpoint and solution snapshot at every exchange, use
-``state-write-every = 1`` and set ``[soln-plugin-writer] dt-out`` to
-``sample-dt``. To save the basis less often, increase ``state-write-every``
-and keep ``dt-out = sample-dt`` so every saved basis has a matching
-solution snapshot. Checkpoint settings such as
-``ncv``, ``eig-tol``, and ``maxiter`` are restored from the session file.
-Checkpoints belong to this plugin and cannot be loaded by the Arnoldi plugin.
+Older configurations can continue to use a positive ``state-write-every``.
+This writes at a sample boundary after at least that many accepted solver
+steps. Only one of ``dt-write`` and ``state-write-every`` may be positive.
+The Krylov--Schur session file restores ``ncv``, ``eig-tol``, and ``maxiter``.

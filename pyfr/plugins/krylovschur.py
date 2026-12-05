@@ -272,14 +272,15 @@ class KrylovSchurRCISession:
             vecs[:, j] /= self._norm(vecs[:, j])
         return vals, vecs
 
-    def save_state(self, path, *, tcurr=None, nacptsteps=None, metadata=None):
+    def save_state(self, path, *, tcurr=None, nacptsteps=None, metadata=None,
+                   version=1):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {name: getattr(self, name) for name in (
             'nloc', 'nglob', 'k', 'which', 'ncv', 'maxiter', '_tol', '_m',
             'nops', 'nrestarts', 'ncycles', '_pending', '_finished', 'reason',
             '_v', '_h', '_vals', '_coeff', 'residuals', '_selected')}
-        payload.update(version=1, engine='krylov-schur',
+        payload.update(version=version, engine='krylov-schur',
                        comm_size=self.comm.size if self.comm is not None else 1,
                        comm_rank=self.comm.rank if self.comm is not None else 0)
         if tcurr is not None:
@@ -295,7 +296,7 @@ class KrylovSchurRCISession:
     @classmethod
     def from_state(cls, path, *, comm=None):
         with np.load(path, allow_pickle=False) as data:
-            if (int(data['version']) != 1 or
+            if (int(data['version']) not in {1, 2} or
                     str(data['engine']) != 'krylov-schur'):
                 raise ValueError('Unsupported Krylov-Schur checkpoint')
             size, rank = (comm.size, comm.rank) if comm is not None else (1, 0)
@@ -345,16 +346,30 @@ class KrylovSchurPlugin(BaseSolverPlugin):
             raise ValueError('sample-dt must exceed the scheduler time tolerance')
         if self.cfg.getint('soln-filter', 'nsteps', 0):
             raise ValueError('Krylov-Schur requires soln-filter nsteps = 0')
-        self._next_sample = intg.tcurr
-        intg.call_plugin_dt(intg.tcurr, self._sample_dt)
         self._abort_when_done = self.cfg.getbool(cfgsect, 'abort-when-done', True)
         basedir = self.cfg.getpath(cfgsect, 'basedir', '.', abs=True)
         basename = self.cfg.get(cfgsect, 'basename')
         self._vals_path = os.path.join(basedir, f'{basename}_eigs.npy')
         self._resume = self.cfg.getbool(cfgsect, 'resume', False)
+        self._write_dt = self.cfg.getfloat(cfgsect, 'dt-write', 0)
         self._state_write_every = self.cfg.getint(cfgsect, 'state-write-every', 0)
+        if not math.isfinite(self._write_dt) or self._write_dt < 0:
+            raise ValueError('dt-write must be finite and >= 0')
         if self._state_write_every < 0:
             raise ValueError('state-write-every must be >= 0')
+        if self._write_dt and self._state_write_every:
+            raise ValueError('Choose either dt-write or state-write-every')
+
+        # A resumed propagator may already be partway to its next sample.
+        if not (intg.isrestart and self._resume):
+            self._sample_times = self._periodic_times(intg, intg.tcurr, self._sample_dt)
+            self._next_sample = next(self._sample_times)
+        if self._write_dt:
+            clock_ulp = max(math.ulp(intg.tcurr), math.ulp(intg.tend))
+            if self._write_dt <= intg.dtmin or self._write_dt < clock_ulp:
+                raise ValueError('dt-write is below the scheduler time resolution')
+            self._write_times = self._output_times(intg, self._write_dt)
+            self._next_write = next(self._write_times)
         self._state_path = os.path.join(basedir,
                                        f'{basename}.state.rank{self._rank}.npz')
         self._ele_types = list(intg.system.ele_types)
@@ -384,7 +399,8 @@ class KrylovSchurPlugin(BaseSolverPlugin):
                                         op=mpi.LAND):
                 raise RuntimeError('Krylov-Schur resume requires a checkpoint on every rank')
             self._restore_state(intg)
-            self._next_sample = intg.tcurr + self._sample_dt
+            self._sample_times = self._periodic_times(intg, self._next_sample, self._sample_dt)
+            self._next_sample = next(self._sample_times)
         else:
             # Start a fresh basis at the snapshot time, before the first step.
             self(intg)
@@ -466,14 +482,18 @@ class KrylovSchurPlugin(BaseSolverPlugin):
         settings.update((k, self.cfg.getfloat(sect, k)) for k in numeric)
         return settings
 
-    def _save_state(self, intg):
+    def _save_state(self, intg, at_sample):
+        metadata = dict(plugin_engine='krylov-schur', sample_dt=self._sample_dt,
+                        next_sample=self._next_sample, at_sample=at_sample,
+                        time_integration=json.dumps(self._time_integration()),
+                        mesh_uuid=str(intg.mesh_uuid), layout=self._layout)
+        if self._adaptive and not at_sample:
+            # The paired native snapshot holds the partially advanced field.
+            metadata['pi_state'] = (intg._dt, intg._errprev)
+        # Older plugins would restart a partial interval from the wrong field.
         self._session.save_state(
             self._state_path, tcurr=intg.tcurr, nacptsteps=intg.nacptsteps,
-            metadata=dict(plugin_engine='krylov-schur',
-                          sample_dt=self._sample_dt,
-                          time_integration=json.dumps(self._time_integration()),
-                          mesh_uuid=str(intg.mesh_uuid),
-                          layout=self._layout))
+            metadata=metadata, version=1 if at_sample else 2)
         self._last_state_write_step = intg.nacptsteps
 
     def _restore_state(self, intg):
@@ -511,6 +531,18 @@ class KrylovSchurPlugin(BaseSolverPlugin):
                 elif current['controller'] != 'none':
                     # Checkpoints predating PI support used a fixed-step controller.
                     raise ValueError('Legacy checkpoint requires fixed-step integration')
+                # Older files were written exclusively at sample boundaries.
+                at_sample = bool(data.get('at_sample', True))
+                self._next_sample = float(data.get('next_sample',
+                                                   saved_time + self._sample_dt))
+                if not (saved_time < self._next_sample <=
+                        saved_time + self._sample_dt + max(self.tol, time_tol)):
+                    raise ValueError('Invalid pending sample time')
+                if self._adaptive and not at_sample:
+                    pi_dt, pi_err = map(float, data['pi_state'])
+                    if not (math.isfinite(pi_dt) and pi_dt > 0 and
+                            math.isfinite(pi_err) and pi_err >= 0):
+                        raise ValueError('Invalid checkpoint PI state')
         except Exception as exc:
             error = str(exc)
         errors = self._comm.allgather(error)
@@ -523,25 +555,42 @@ class KrylovSchurPlugin(BaseSolverPlugin):
             if self._abort_when_done:
                 intg.plugin_abort('Krylov-Schur checkpoint is already complete',
                                   successful=True)
-        elif self._session.needs_operator:
-            self._set_stepper_vector(intg, self._session._get_requested_x())
-        else:
+        elif not self._session.needs_operator:
             raise RuntimeError('Checkpoint has no pending operator request')
+        elif at_sample:
+            self._set_stepper_vector(intg, self._session._get_requested_x())
+        elif self._adaptive:
+            intg._dt, intg._errprev = pi_dt, pi_err
+
+    def _at_event(self, intg, target, name):
+        roundoff = 2*max(math.ulp(target), math.ulp(intg.tcurr))
+        tol = roundoff if self._adaptive else max(roundoff, self.tol)
+        if name == 'checkpoint':
+            # The stock controller can take a full dt-min for a short
+            # remainder. Save the accepted field at its actual time.
+            tol = intg.dtmin + roundoff
+        if intg.tcurr < target - tol:
+            return False
+        if (self._adaptive or self._write_dt) and self._before_scheduled_time(intg, target):
+            return False
+        if intg.tcurr > target + tol:
+            self._missed_event(intg, target, name)
+        return True
 
     def __call__(self, intg):
         if self._done:
             return
-        target = self._next_sample
-        roundoff = 2*max(math.ulp(target), math.ulp(intg.tcurr))
-        # Preserve the fixed-step timing tolerance used by the other plugins.
-        tol = roundoff if self._adaptive else max(roundoff, self.tol)
-        if intg.tcurr < target - tol:
-            return
-        # A PI step just shy of a scheduled stop can have another step to go.
-        if self._adaptive and intg.tcurr < target and intg.tcurr not in intg.tlist:
-            return
-        if intg.tcurr > target + tol:
-            self._missed_sample(intg)
+        at_sample = self._at_event(intg, self._next_sample, 'sample')
+        if at_sample:
+            self._sample(intg)
+        if self._write_dt and self._at_event(intg, self._next_write, 'checkpoint'):
+            self._save_state(intg, at_sample)
+            self._next_write = next(self._write_times)
+        elif (at_sample and self._state_write_every and
+              intg.nacptsteps - self._last_state_write_step >= self._state_write_every):
+            self._save_state(intg, at_sample)
+
+    def _sample(self, intg):
         if self._session is None:
             self._session = self._session_cls(
                 self._nloc, self._nglob, k=self._k, which=self._which,
@@ -554,7 +603,7 @@ class KrylovSchurPlugin(BaseSolverPlugin):
         if self._rank == self._root:
             print(f'Krylov-Schur: time={intg.tcurr}, '
                   f'state={out["state"]}', flush=True)
-        self._next_sample = intg.tcurr + self._sample_dt
+        self._next_sample = next(self._sample_times)
         self._done = out['state'] == 'done'
         if self._done:
             self._save_results(intg)
@@ -564,13 +613,9 @@ class KrylovSchurPlugin(BaseSolverPlugin):
                                   successful=True)
         else:
             self._set_stepper_vector(intg, out['x'])
-        if (self._state_write_every and
-                intg.nacptsteps - self._last_state_write_step >=
-                self._state_write_every):
-            self._save_state(intg)
 
-    def _missed_sample(self, intg):
-        raise RuntimeError(f'Missed Krylov-Schur sample at {self._next_sample} '
+    def _missed_event(self, intg, target, name):
+        raise RuntimeError(f'Missed Krylov-Schur {name} at {target} '
                            f'(solver time {intg.tcurr}). Align output times '
                            'with sample-dt or reduce dt-min.')
 
@@ -578,6 +623,8 @@ class KrylovSchurPlugin(BaseSolverPlugin):
         super().finalise(intg)
         self._vecs_writer.flush()
         # The scheduler can merge the final stop with a nearby writer event.
-        if (not self._done and not intg._abort and
-                self._next_sample <= intg.tend and intg.tcurr >= intg.tlist[-1]):
-            self._missed_sample(intg)
+        if not self._done and not intg._abort and intg.tcurr >= intg.tlist[-1]:
+            if self._next_sample <= intg.tend:
+                self._missed_event(intg, self._next_sample, 'sample')
+            if self._write_dt and self._next_write <= intg.tend:
+                self._missed_event(intg, self._next_write, 'checkpoint')

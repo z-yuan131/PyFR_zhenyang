@@ -52,7 +52,15 @@ class WriterPlugin(PostactionMixin, RegionMixin, BaseSolnPlugin):
         self.fpdtype = intg.backend.fpdtype
 
         # Register our output times with the integrator
-        intg.call_plugin_dt(intg.tcurr, self.dt_out)
+        # A native restart paired with a Krylov checkpoint needs the same
+        # accepted field, even when another event falls just before it.
+        ks = 'solver-plugin-krylovschur'
+        self._checkpoint_times = None
+        if self.cfg.hasopt(ks, 'dt-write') and self.cfg.getfloat(ks, 'dt-write') > 0:
+            self._checkpoint_times = self._output_times(intg, self.dt_out)
+            self._next_output = next(self._checkpoint_times) if intg.isrestart else intg.tcurr
+        else:
+            intg.call_plugin_dt(intg.tcurr, self.dt_out)
 
         # If we're not restarting then make sure we write out the initial
         # solution when we are called for the first time
@@ -105,7 +113,11 @@ class WriterPlugin(PostactionMixin, RegionMixin, BaseSolnPlugin):
     def __call__(self, intg):
         self._writer.probe()
 
-        if intg.tcurr - self.tout_last < self.dt_out - self.tol:
+        if self._checkpoint_times is not None:
+            if self._before_scheduled_time(intg, self._next_output):
+                return
+            self._next_output = next(self._checkpoint_times)
+        elif intg.tcurr - self.tout_last < self.dt_out - self.tol:
             return
 
         # Prepare the data and metadata

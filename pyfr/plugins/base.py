@@ -1,5 +1,7 @@
 from collections import defaultdict
 import functools as ft
+import itertools as it
+import math
 from pathlib import Path
 import shlex
 from weakref import WeakValueDictionary
@@ -141,6 +143,32 @@ class BasePlugin:
 
     def __call__(self, intg):
         pass
+
+    @staticmethod
+    def _periodic_times(intg, first, interval):
+        first = max(first, intg.tcurr)
+        intg.call_plugin_dt(first, interval)
+        # Match the floating-point increment of PyFR's np.arange schedule.
+        step = (first + interval) - first
+        return (first + i*step for i in it.count())
+
+    def _output_times(self, intg, interval):
+        # Anchor writes to tstart so a dt-min overshoot at restart does not
+        # shift every subsequent checkpoint and snapshot.
+        index = math.floor((intg.tcurr - intg.tstart)/interval) + 1
+        first = intg.tstart + index*interval
+        roundoff = min(2*math.ulp(intg.tcurr), interval/2)
+        if first - intg.tcurr <= roundoff:
+            first = intg.tstart + (index + 1)*interval
+        return self._periodic_times(intg, first, interval)
+
+    @staticmethod
+    def _before_scheduled_time(intg, target):
+        # A nearby accepted step can still have a final step to the target.
+        if intg.tcurr >= target:
+            return False
+        tol = 2*max(math.ulp(target), math.ulp(intg.tcurr))
+        return target - intg.tcurr > tol or intg.tcurr not in intg.tlist
 
     def finalise(self, intg):
         pass
