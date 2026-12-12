@@ -2,6 +2,7 @@ from pyfr.plugins.arnoldi import ArnoldiPlugin
 from pyfr.plugins.ascent import AscentPlugin
 from pyfr.plugins.base import (BaseCLIPlugin, BasePlugin, BaseSolnPlugin,
                                BaseSolverPlugin)
+from pyfr.plugins.boostconv import BoostConvPlugin
 from pyfr.plugins.dtstats import DtStatsPlugin
 from pyfr.plugins.fluidforce import FluidForcePlugin
 from pyfr.plugins.fwh import FWHPlugin
