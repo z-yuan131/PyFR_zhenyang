@@ -120,6 +120,13 @@ class WriterPlugin(PostactionMixin, RegionMixin, BaseSolnPlugin):
         elif intg.tcurr - self.tout_last < self.dt_out - self.tol:
             return
 
+        self.write_now(intg)
+
+    def write_now(self, intg):
+        """Write the current solution once, also for off-schedule convergence."""
+        if self.tout_last == intg.tcurr:
+            return
+
         # Prepare the data and metadata
         data = self._prepare_data(intg)
         metadata = self._prepare_metadata(intg)
