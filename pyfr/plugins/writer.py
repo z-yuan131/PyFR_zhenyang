@@ -122,9 +122,9 @@ class WriterPlugin(PostactionMixin, RegionMixin, BaseSolnPlugin):
 
         self.write_now(intg)
 
-    def write_now(self, intg):
-        """Write the current solution once, also for off-schedule convergence."""
-        if self.tout_last == intg.tcurr:
+    def write_now(self, intg, *, force=False):
+        """Allow steady iterations to write different states at fixed time."""
+        if not force and self.tout_last == intg.tcurr:
             return
 
         # Prepare the data and metadata

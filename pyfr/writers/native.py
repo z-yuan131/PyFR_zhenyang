@@ -301,7 +301,7 @@ class NativeWriter:
                     for rbinfo in rbufs]
 
             def write():
-                with self._lock:
+                with self._lock, f:
                     # Write the buffers to the file in order
                     for off, nb, r in sorted(bufs):
                         if r == root:

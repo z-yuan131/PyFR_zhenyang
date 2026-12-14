@@ -12,6 +12,13 @@ def get_integrator(backend, systemcls, mesh, initsoln, cfg):
         cn = cfg.get('solver-time-integrator', 'controller')
         sn = cfg.get('solver-time-integrator', 'scheme')
 
+        if sn == 'newton-krylov':
+            from pyfr.integrators.std.newton import NewtonKrylovIntegrator
+
+            if cn != 'none':
+                raise ValueError('Newton–Krylov requires controller = none')
+            return NewtonKrylovIntegrator(backend, systemcls, mesh, initsoln, cfg)
+
         cc = subclass_where(BaseStdController, controller_name=cn)
         sc = subclass_where(BaseStdStepper, stepper_name=sn)
     elif form == 'dual':
