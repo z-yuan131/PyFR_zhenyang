@@ -1,7 +1,10 @@
+import h5py
 import numpy as np
 
 from pyfr.cache import memoize
+from pyfr.mpiutil import get_comm_rank_root, mpi
 from pyfr.readers.native import NativeReader
+from pyfr.shapes import BaseShape
 from pyfr.solvers.baseadvecdiff import BaseAdvectionDiffusionSystem
 from pyfr.solvers.lnavstokes.elements import LinearNavierStokesElements
 from pyfr.solvers.lnavstokes.inters import (LinearNavierStokesBaseBCInters,
@@ -9,6 +12,7 @@ from pyfr.solvers.lnavstokes.inters import (LinearNavierStokesBaseBCInters,
                                             LinearNavierStokesMPIInters,
                                             average_baseflow_faces)
 from pyfr.solvers.navstokes.elements import NavierStokesElements
+from pyfr.util import subclass_where
 
 
 class LinearNavierStokesSystem(BaseAdvectionDiffusionSystem):
@@ -19,6 +23,13 @@ class LinearNavierStokesSystem(BaseAdvectionDiffusionSystem):
     bbcinterscls = LinearNavierStokesBaseBCInters
 
     def __init__(self, backend, mesh, initsoln, nregs, cfg, serialiser):
+        if cfg.hasopt('solver', 'eddy-viscosity'):
+            if not 0 < cfg.getfloat('constants', 'Prt', 0.9) < np.inf:
+                raise ValueError('Prt must be finite and positive')
+            self._eddy_scale = cfg.getfloat('solver', 'eddy-viscosity-scale', 1)
+            if not 0 <= self._eddy_scale < np.inf:
+                raise ValueError('Expected finite nonnegative eddy viscosity scale')
+
         self.baseflow_upts = []
         self.baseflow_fpts = []
         self.baseflow_qpts = []
@@ -57,11 +68,14 @@ class LinearNavierStokesSystem(BaseAdvectionDiffusionSystem):
             nfpts = ele.nfpts
 
             def alloc(npts, name):
-                shape = (npts, nvars, neles)
-                state = self.backend.matrix(shape, tags={'align'},
-                                            extent=nonce + 'baseflow_' + name)
-                grad = self.backend.matrix((ndims, *shape), tags={'align'},
-                                           extent=nonce + 'baseflow_grad_' + name)
+                state = self.backend.matrix(
+                    (npts, ele.nbase, neles), tags={'align'},
+                    extent=nonce + 'baseflow_' + name
+                )
+                grad = self.backend.matrix(
+                    (ndims, npts, nvars, neles), tags={'align'},
+                    extent=nonce + 'baseflow_grad_' + name
+                )
                 return state, grad
 
             ub_u, gb_u = alloc(nupts, 'upts')
@@ -86,7 +100,7 @@ class LinearNavierStokesSystem(BaseAdvectionDiffusionSystem):
 
             # Source kernels run at solution points.
             ele._set_external(
-                'ub', f'in fpdtype_t[{nvars}]', value=ub_u
+                'ub', f'in fpdtype_t[{ele.nbase}]', value=ub_u
             )
             ele._set_external(
                 'gb', f'in fpdtype_t[{ndims}][{nvars}]', value=gb_u
@@ -152,7 +166,7 @@ class LinearNavierStokesSystem(BaseAdvectionDiffusionSystem):
         super().evalsrcmacros(uinoutbank)
 
     def _init_baseflow_cache(self):
-        cons = self._get_baseflow_soln()
+        cons, eddy = self._get_baseflow_soln()
         breg = 1 if self.nregs > 1 else 0
         saved = self.ele_scal_upts(0) if breg == 0 else None
 
@@ -164,6 +178,7 @@ class LinearNavierStokesSystem(BaseAdvectionDiffusionSystem):
         # both to the evaluation points before applying the ideal-gas chain rule.
         for i, etype in enumerate(self.ele_types):
             u = cons.pop(etype)
+            mut = eddy.pop(etype, None)
             g = self.eles_vect_upts[i].get()
             targets = [
                 (self.baseflow_upts[i], self.baseflow_grad_upts[i], None),
@@ -174,6 +189,11 @@ class LinearNavierStokesSystem(BaseAdvectionDiffusionSystem):
                                 self._m7[etype]))
             for ub, gb, interp in targets:
                 pri, pgrad = self._baseflow_primitives(u, g, self.cfg, interp)
+                if mut is not None:
+                    # Interpolating a positive nodal field may undershoot at
+                    # quadrature and face points. Keep the closure dissipative.
+                    mt = mut if interp is None else np.maximum(interp @ mut, 0)
+                    pri = np.concatenate((pri, mt[:, None, :]), axis=1)
                 ub.set(pri)
                 gb.set(pgrad)
                 del pri, pgrad
@@ -200,10 +220,45 @@ class LinearNavierStokesSystem(BaseAdvectionDiffusionSystem):
         )
         return pri.swapaxes(0, 1), np.asarray(pgrad).transpose(1, 2, 0, 3)
 
+    def _read_eddy_viscosity(self, reader):
+        if not self.cfg.hasopt('solver', 'eddy-viscosity'):
+            return {}
+
+        comm, *_ = get_comm_rank_root()
+        path = self.cfg.getpath('solver', 'eddy-viscosity', abs=True)
+        order = self.cfg.getint('solver', 'order')
+        eddy = {}
+        with h5py.File(path, 'r') as f:
+            if ('mesh-uuid' not in f or
+                    f['mesh-uuid'].asstr()[()] != self.mesh.uuid):
+                raise ValueError('Frozen eddy viscosity mesh UUID mismatch')
+
+            # Use the same distributed element read as the native base flow,
+            # including types for which this rank owns no elements.
+            for etype, scatter in reader.escatter.items():
+                key = f'eddy/p{order}-{etype}'
+                pts = subclass_where(BaseShape, name=etype)(None, self.cfg).upts
+                shape = (len(reader.f[f'eles/{etype}']), len(pts))
+                if key not in f or f[key].shape != shape:
+                    raise ValueError(f'Expected eddy viscosity {key} shaped {shape}')
+                ds = f[key]
+                if not np.array_equal(ds.attrs.get('pts'), pts):
+                    raise ValueError(f'Wrong eddy viscosity solution points in {key}')
+                mt = scatter(ds).T
+                valid = (mt >= 0).all()
+                mt = self._eddy_scale*mt
+                valid &= np.isfinite(mt).all()
+                if not comm.allreduce(bool(valid), op=mpi.LAND):
+                    raise ValueError('Expected finite nonnegative eddy viscosity')
+                if scatter.cnt:
+                    eddy[etype] = mt
+        return eddy
+
     def _get_baseflow_soln(self):
         path = self.cfg.getpath('solver', 'baseflow-soln', abs=True)
         reader = NativeReader(self.mesh.fname, self.mesh.pname, construct_con=False)
         try:
+            eddy = self._read_eddy_viscosity(reader)
             soln = reader.load_soln(path)
         finally:
             reader.close()
@@ -227,4 +282,4 @@ class LinearNavierStokesSystem(BaseAdvectionDiffusionSystem):
 
             base[etype] = state
 
-        return base
+        return base, eddy

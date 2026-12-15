@@ -30,17 +30,28 @@ def average_baseflow_faces(system):
         system.backend.run_kernels(unpacks + k['mpiint/average_base'], wait=True)
 
 
+class LinearTplargsMixin(TplargsMixin):
+    @property
+    def nbase(self):
+        return self.nvars + self.cfg.hasopt('solver', 'eddy-viscosity')
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._tplargs['nbase'] = self.nbase
+
+
 class BaseflowFaceInters:
     def _bind_baseflow(self, mpi_face):
         be = self._be
-        self._set_external('ub', f'in view fpdtype_t[{self.nvars}]',
+        self._set_external('ub', f'in view fpdtype_t[{self.nbase}]',
                            value=self._baseflow_lhs)
         self._set_external('gb', f'in view fpdtype_t[{self.ndims}][{self.nvars}]',
                            value=self._basegrad_lhs)
         be.pointwise.register('pyfr.solvers.lnavstokes.kernels.averagebase')
         self.kernels['average_base'] = lambda: be.kernel(
             'averagebase', dims=[self.ninterfpts],
-            tplargs=dict(nvars=self.nvars, ndims=self.ndims, mpi_face=mpi_face),
+            tplargs=dict(nvars=self.nvars, nbase=self.nbase, ndims=self.ndims,
+                         mpi_face=mpi_face),
             ul=self._baseflow_lhs, ur=self._baseflow_rhs,
             gl=self._basegrad_lhs, gr=self._basegrad_rhs
         )
@@ -51,8 +62,8 @@ class BaseflowIntInters(BaseflowFaceInters):
         super().__init__(be, lhs, rhs, elemap, cfg)
 
         # Baseflow state and gradients at interface flux points.
-        self._baseflow_lhs = self._scal_view(lhs, 'get_baseflow_for_inter')
-        self._baseflow_rhs = self._scal_view(rhs, 'get_baseflow_for_inter')
+        self._baseflow_lhs = self._view(lhs, 'get_baseflow_for_inter', (self.nbase,))
+        self._baseflow_rhs = self._view(rhs, 'get_baseflow_for_inter', (self.nbase,))
         self._basegrad_lhs = self._vect_view(lhs, 'get_basegrad_for_inter')
         self._basegrad_rhs = self._vect_view(rhs, 'get_basegrad_for_inter')
 
@@ -63,7 +74,8 @@ class BaseflowMPIInters(BaseflowFaceInters):
     def __init__(self, be, lhs, rhsrank, elemap, cfg):
         super().__init__(be, lhs, rhsrank, elemap, cfg)
 
-        self._baseflow_lhs = self._scal_xchg_view(lhs, 'get_baseflow_for_inter')
+        self._baseflow_lhs = self._xchg_view(lhs, 'get_baseflow_for_inter',
+                                             (self.nbase,))
         self._baseflow_rhs = be.xchg_matrix_for_view(self._baseflow_lhs)
         self._basegrad_lhs = self._vect_xchg_view(lhs, 'get_basegrad_for_inter')
         self._basegrad_rhs = be.xchg_matrix_for_view(self._basegrad_lhs)
@@ -84,10 +96,10 @@ class BaseflowBCInters:
     def __init__(self, be, lhs, elemap, cfgsect, cfg, bccomm):
         super().__init__(be, lhs, elemap, cfgsect, cfg, bccomm)
 
-        self._baseflow_lhs = self._scal_view(lhs, 'get_baseflow_for_inter')
+        self._baseflow_lhs = self._view(lhs, 'get_baseflow_for_inter', (self.nbase,))
         self._basegrad_lhs = self._vect_view(lhs, 'get_basegrad_for_inter')
 
-        self._set_external('ub', f'in view fpdtype_t[{self.nvars}]',
+        self._set_external('ub', f'in view fpdtype_t[{self.nbase}]',
                            value=self._baseflow_lhs)
         self._set_external('gb', f'in view fpdtype_t[{self.ndims}][{self.nvars}]',
                            value=self._basegrad_lhs)
@@ -102,12 +114,13 @@ class BaseflowBCInters:
         if wall:
             be.pointwise.register('pyfr.solvers.lnavstokes.kernels.wallbase')
             self.kernels['wall_base'] = lambda: be.kernel(
-                'wallbase', dims=[self.ninterfpts], tplargs=dict(nvars=self.nvars),
+                'wallbase', dims=[self.ninterfpts],
+                tplargs=dict(nvars=self.nvars, nbase=self.nbase),
                 ub=self._baseflow_lhs
             )
 
 
-class LinearNavierStokesIntInters(TplargsMixin,
+class LinearNavierStokesIntInters(LinearTplargsMixin,
                                   BaseflowIntInters,
                                   FluidIntIntersMixin,
                                   BaseAdvectionDiffusionIntInters):
@@ -134,7 +147,7 @@ class LinearNavierStokesIntInters(TplargsMixin,
         )
 
 
-class LinearNavierStokesMPIInters(TplargsMixin,
+class LinearNavierStokesMPIInters(LinearTplargsMixin,
                                   BaseflowMPIInters,
                                   FluidMPIIntersMixin,
                                   BaseAdvectionDiffusionMPIInters):
@@ -160,7 +173,7 @@ class LinearNavierStokesMPIInters(TplargsMixin,
         )
 
 
-class LinearNavierStokesBaseBCInters(TplargsMixin, 
+class LinearNavierStokesBaseBCInters(LinearTplargsMixin,
                                      BaseflowBCInters,
                                      BaseAdvectionDiffusionBCInters):
     cflux_state = None

@@ -12,7 +12,12 @@
 % endif
 </%pyfr:macro>
 
-<%pyfr:macro name='linear_stress' params='gq, mu, dmu, tau, dtau' externs='gb'>
+<%pyfr:macro name='linear_stress' params='gq, mu, dmu, tau, dtau' externs='ub, gb'>
+    // Frozen dynamic eddy viscosity contributes no perturbation to dmu.
+    fpdtype_t mueff = mu;
+% if nbase > nvars:
+    mueff += ub[${nvars}];
+% endif
     fpdtype_t divb = ${' + '.join(f'gb[{i}][{i+1}]' for i in range(ndims))};
     fpdtype_t divq = ${' + '.join(f'gq[{i}][{i+1}]' for i in range(ndims))};
 % for i, j in pyfr.ndrange(ndims, ndims):
@@ -23,8 +28,8 @@
         strainb -= ${2/3}*divb;
         strainq -= ${2/3}*divq;
 % endif
-        tau[${i}][${j}] = mu*strainb;
-        dtau[${i}][${j}] = mu*strainq + dmu*strainb;
+        tau[${i}][${j}] = mueff*strainb;
+        dtau[${i}][${j}] = mueff*strainq + dmu*strainb;
     }
 % endfor
 </%pyfr:macro>
@@ -43,6 +48,9 @@
         fpdtype_t dgt = (gq[${i}][${nvars-1}] - theta*gq[${i}][0]
                          - dtheta*gb[${i}][0] - q[0]*gt)*ir;
         fout[${i}][${nvars-1}] -= ${c['gamma']/c['Pr']}*(mu*dgt + dmu*gt);
+% if nbase > nvars:
+        fout[${i}][${nvars-1}] -= ${c['gamma']/c['Prt']}*ub[${nvars}]*dgt;
+% endif
     }
 % for j in range(ndims):
     // Linearization of the velocity flux -tau/rho.

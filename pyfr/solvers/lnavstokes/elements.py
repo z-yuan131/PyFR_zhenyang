@@ -17,6 +17,11 @@ class LinearNavierStokesElements(BaseFluidElements, BaseAdvectionDiffusionElemen
 
     dualcoeffs = convars
 
+    @property
+    def nbase(self):
+        # A frozen viscosity travels with the mean, never with perturbations.
+        return self.nvars + self.cfg.hasopt('solver', 'eddy-viscosity')
+
     @staticmethod
     def pri_to_con(pris, cfg):
         return list(pris)
@@ -44,7 +49,7 @@ class LinearNavierStokesElements(BaseFluidElements, BaseAdvectionDiffusionElemen
         self._set_external('vsrc', f'in fpdtype_t[{self.nvars}]', source)
         self.add_src_macro('pyfr.solvers.baseadvec.kernels.linsource', 'linsource', {})
         self._be.pointwise.register(f'{self._kprefix}.volsource')
-        tplargs = dict(ndims=self.ndims, nvars=self.nvars,
+        tplargs = dict(ndims=self.ndims, nvars=self.nvars, nbase=self.nbase,
                        c=self.cfg.items_as('constants', float),
                        visc_corr=self.cfg.get('solver', 'viscosity-correction', 'none'))
         self.kernels['volsource'] = lambda uin: self._be.kernel(
@@ -73,6 +78,7 @@ class LinearNavierStokesElements(BaseFluidElements, BaseAdvectionDiffusionElemen
         tplargs = {
             'ndims': self.ndims,
             'nvars': self.nvars,
+            'nbase': self.nbase,
             'nverts': len(self.basis.linspts),
             'c': self.cfg.items_as('constants', float),
             'jac_exprs': self.basis.jac_exprs,

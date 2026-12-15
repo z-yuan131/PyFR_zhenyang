@@ -1,8 +1,7 @@
 from pyfr.solvers.baseadvecdiff import BaseAdvectionDiffusionBCInters
-from pyfr.solvers.navstokes.inters import TplargsMixin
 from pyfr.solvers.lnavstokes.inters import (
     BaseflowBCInters, LinearNavierStokesIntInters,
-    LinearNavierStokesMPIInters
+    LinearNavierStokesMPIInters, LinearTplargsMixin
 )
 
 
@@ -15,7 +14,7 @@ class AdjointLinearNavierStokesMPIInters(LinearNavierStokesMPIInters):
 
 
 class AdjointLinearNavierStokesBaseBCInters(
-        TplargsMixin, BaseflowBCInters, BaseAdvectionDiffusionBCInters):
+        LinearTplargsMixin, BaseflowBCInters, BaseAdvectionDiffusionBCInters):
     cflux_state = None
     _kprefix = 'pyfr.solvers.alnavstokes.kernels'
 
